@@ -18,6 +18,7 @@ from app.auth.security import (
 )
 from app.db.models import User
 from app.db.session import get_db
+from app.guardrails.safety import normalize_allergens as _canonical_allergens
 from app.schemas.contracts import (
     AuthResponse,
     EvalTokenRequest,
@@ -33,14 +34,7 @@ router = APIRouter(prefix="/api", tags=["auth"])
 
 
 def _normalize_allergens(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for item in items:
-        val = item.strip().lower()
-        if val and val not in seen:
-            seen.add(val)
-            cleaned.append(val)
-    return cleaned
+    return sorted(_canonical_allergens(items))
 
 
 def _city_coords(city: str) -> tuple[float, float]:

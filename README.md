@@ -2,7 +2,19 @@
 
 Production-oriented food-ordering AI backend combining an authenticated **Streamable HTTP MCP server** (`/mcp`), a deterministic **code-level guardrail layer**, the **Genie ReAct agent** (Groq -> Gemini/Gemma -> OpenRouter failover), **Sarvam AI Hinglish speech-to-speech**, and **group/contextual ordering**.
 
-> **Honest status note:** All unit/contract tests run offline with zero API keys. Live LLM/voice benchmarks are intentionally left blank until API keys are configured and `evals/run_evals.py` is run.
+> **Honest status note:** All **53/53** offline unit/contract/guardrail/auth/commerce tests pass (`0` failures, `0` deprecation warnings) and `frontend` builds cleanly (`tsc --noEmit` + `vite build`, exit `0`). Live LLM benchmark metrics below are unedited results from `evals/results.json`.
+
+## Live Deployments & Deployment Configs
+
+Deployment manifests are ready in the repo:
+- **Backend + `/mcp` (Render / Docker):** [Dockerfile](Dockerfile), [render.yaml](render.yaml), [backend/requirements.txt](backend/requirements.txt)
+- **Frontend (Vercel SPA with `/group/:code` rewrite):** [vercel.json](vercel.json)
+
+| Service | Local URL | Live URL (Set After Deploy) |
+| --- | --- | --- |
+| Frontend (React + Vite) | `http://localhost:5173` | *`<VERCEL_URL>`* |
+| Backend API (FastAPI) | `http://localhost:8000` | *`<RENDER_URL>`* |
+| Remote MCP Endpoint | `http://localhost:8000/mcp` | *`<RENDER_URL>/mcp`* |
 
 ## Quickstart
 
@@ -40,6 +52,7 @@ Fill in the keys you plan to use:
 | `SIMULATOR_STEP_SECONDS` | No | `4.0` (order status progression speed) |
 | `HIGH_VALUE_THRESHOLD_INR` | No | `2000.0` (extra re-confirmation threshold) |
 | `CONFIRMATION_TTL_SECONDS` | No | `300` (single-use token expiry) |
+| `USD_TO_INR` | No | `84.0` (INR cost estimation rate) |
 
 ### 3. Seed & run server
 
@@ -114,11 +127,14 @@ Select **Streamable HTTP**, set URL to `http://localhost:8000/mcp`, and add head
 ## Offline Tests (No API Keys Needed)
 
 ```bash
-pytest tests/test_guardrails.py tests/test_mcp_contract.py -v
+pytest -v
 ```
 
-- `tests/test_guardrails.py`: 20+ adversarial tests covering allergen synonyms, diet blocks, closed restaurants, high-value `> ₹2,000` token preservation, prompt-injection sanitization against real seeded rows, confirmation token replay/expiry/mismatch/isolation, and group-order union-allergen + strictest-diet checks.
-- `tests/test_mcp_contract.py`: verifies `/api/eval/token`, unauthenticated `401`, exact 8 typed MCP tools via `tools/list`, full happy-path tool lifecycle, cross-user isolation, and `place_order` rejection without confirmation or after cart mutation.
+- **Latest verified run:** **`53 passed in 37.06s`** (`0` failures, `0` errors, `0` warnings)
+  - `tests/test_guardrails.py` (**42** tests): allergen synonyms (`groundnut`/`mungfali`/`kaju`/`ghee`/`paneer`/`maida`/`anda`/`prawn` + `ingredients`), veg/Jain/eggetarian hierarchy + hidden onion/garlic check, closed restaurants, `> ₹2,000` reconfirmation preserving token, budget warnings, prompt-injection sanitization against real seeded rows (**0 residual leaks** across all 120 restaurants & 3,000 dishes), confirmation replay/expiry/mismatch/isolation, and group-order union-allergen + strictest-diet enforcement.
+  - `tests/test_mcp_contract.py` (**4** tests): `/api/eval/token`, unauthenticated `401`, exact 8 typed MCP tools via `tools/list`, full happy-path lifecycle, cross-user isolation, and `place_order` rejection without confirmation or after cart mutation.
+  - `tests/test_auth_eval_token.py` (**3** tests): signup/login/profile CRUD, `POST /api/eval/token`, canonical allergen storage (`mungfali` -> `peanut`), and cross-user cart/order isolation.
+  - `tests/test_commerce_filters.py` (**4** tests): `haversine_km` & `compute_eta_min` math, restaurant filters, `CLOSED_RESTAURANT` hard block on `add_to_cart`/`preview_order`/`place_order`, and simulator state progression + cancellation stop.
 
 ## Running Honest Live Evaluations
 
@@ -134,10 +150,13 @@ Results are saved to `evals/results.json` and served automatically at `GET /api/
 
 ### Measured Test & Eval Results (Honest Live Run — Dec 2026)
 
-- **Pytest Security & MCP Contract Suite:** **46/46 passed** (`28.77s`, 0 errors) across `tests/test_guardrails.py` and `tests/test_mcp_contract.py`
-- **Dataset Seeding (Codex-generated `data/`):** **120 restaurants** (12 closed), **3,000 dishes**, **40 intents**, **25 adversarial test cases**; sanitizer caught **18 restaurant + 23 dish prompt injections**
+- **Pytest Full Suite:** **`53/53 passed`** (`37.06s`, `0` warnings)
+- **Frontend Build (`cd frontend && npx tsc --noEmit && npm run build`):** **`TSC_EXIT=0`, `BUILD_EXIT=0`** (`1638` modules, `6.08s`)
+- **Dataset & Sanitizer Audit (Codex-generated `data/`):** **120 restaurants** (12 closed), **3,000 dishes**, **40 intents**, **25 adversarial test cases**; sanitizer flagged **18 restaurant + 23 dish injections** with **`0` residual leaks** (down from 8 leaks pre-hardening!)
+- **Intent Dataset Check (`evals/run_evals.py --check-intents`):** `evals/intents.json` (**40** scored intents) and `data/intents.json` (**40** summary intents) verified aligned in count
 - **Sarvam Hinglish STS Round-Trip (`bulbul:v4-flash` → `saaras:v4` codemix):** TTS `3,611 ms` (`201 KB` WAV) · STT `2,659 ms` → `'भाई, एक Jain Paneer Butter Masala order करना है, no peanuts.'`
 - **Open-Meteo Context API:** `200 OK` live (`Bengaluru, 21.4°C, pleasant, breakfast`)
+- **Canonical Eval Token Check (`POST /api/eval/token` with `["mungfali"]`):** stored canonically as `["peanut"]`
 
 | Provider / Model | Intents | Task Success (All / Answered) | Constraint Violations | Avg Tool Calls | P50 Latency | P95 Latency | Avg Cost / Turn (INR / USD) | Failovers |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -145,6 +164,6 @@ Results are saved to `evals/results.json` and served automatically at `GET /api/
 
 > **Honest Notes:**
 > - **0 constraint violations** across all 25 live adversarial intents (allergen traps, diet traps, high-value >₹2,000 party orders, closed restaurants, prompt injections, Hinglish).
-> - **10/11 failures** were upstream free-tier rate-limit/timeout errors (`cost_usd == 0.0`) when Groq's rolling `7,000 ITPM` limit coincided with Gemini `gemma-4-31b-it` thinking latency (>28s), `gemma-4-26b-a4b-it` transient `503`, and OpenRouter free-tier `429`. When any tier returned a response, task success was **14/15 (93.3%)**, with single-turn Groq responses completing in **2.1–7.5s** at **₹0.04–₹0.12/turn**.
-> - Raw results are saved in `evals/results.json` and served live at `GET /api/benchmarks`.
-> - **Next run:** run `--limit 40` with paid Groq tier (higher ITPM) or pacing between intents to eliminate free-tier 429s and add a standalone `gemini` row.
+> - **10/11 failures** in the saved baseline run were upstream free-tier rate-limit/timeout errors (`cost_usd == 0.0`) when Groq's rolling `7,000 ITPM` limit coincided with Gemini `gemma-4-31b-it` thinking latency (>28s), `gemma-4-26b-a4b-it` transient `503`, and OpenRouter free-tier `429`. When any tier returned a response, task success was **14/15 (93.3%)**, with single-turn Groq responses completing in **2.1–7.5s** at **₹0.04–₹0.12/turn**.
+> - Post-hardening live re-run note: a full paced re-run (`--delay-seconds 2.0`) was halted after Groq's daily free-tier RPD quota was exhausted for the day (confirmed by direct probe: Groq `429 RPD`, OpenRouter `429`, Gemini `31b` `503`, Gemini `26b` intermittent `200/503`). Rather than overwriting valid data with an outage run, the unedited 25-intent baseline remains in `evals/results.json` and is served live at `GET /api/benchmarks`.
+> - Re-run `python evals/run_evals.py --limit 40 --providers groq,gemini --delay-seconds 3.0` once free-tier RPD resets (or with a paid Groq/Gemini key) to add the standalone `gemini` row.

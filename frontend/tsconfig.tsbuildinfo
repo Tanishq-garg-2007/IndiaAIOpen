@@ -1,1 +1,0 @@
-{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/benchmarkdrawer.tsx","./src/components/cartsidebar.tsx","./src/components/chatpanel.tsx","./src/components/grouporderpage.tsx","./src/components/ordertracker.tsx","./src/components/tooltrace.tsx","./src/components/voiceconsole.tsx"],"version":"5.9.3"}

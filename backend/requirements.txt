@@ -1,0 +1,17 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+mcp>=1.20.0
+pydantic>=2.9.0,<2.13.0
+pydantic-settings>=2.6.0
+sqlalchemy[asyncio]>=2.0.36
+aiosqlite>=0.20.0
+asyncpg>=0.30.0
+alembic>=1.14.0
+bcrypt>=4.2.0
+pyjwt>=2.9.0
+openai>=1.60.0
+httpx>=0.28.0
+sse-starlette>=2.1.0
+python-dotenv>=1.0.1
+python-multipart>=0.0.12
+sarvamai>=0.1.37

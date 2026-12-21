@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import math
-import secrets
-import string
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -12,6 +9,21 @@ from typing import Any
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.commerce.helpers import (
+    DELIVERY_FEE_INR,
+    TAX_RATE,
+    _calc_bill,
+    _compute_group_constraints,
+    _dish_matches_filters,
+    _dish_to_item,
+    _effective_dish_allergens,
+    _generate_share_code,
+    _order_to_record,
+    _restaurant_to_summary,
+    _validate_dish_for_user,
+    compute_eta_min,
+    haversine_km,
+)
 from app.commerce.simulator import broadcaster, schedule_order_simulation
 from app.config import get_settings
 from app.db.models import CartItem, Dish, GroupOrder, Order, Restaurant, User
@@ -25,7 +37,6 @@ from app.guardrails.safety import (
     check_budget,
     check_diet_conflict,
     normalize_allergens,
-    strictest_diet,
 )
 from app.guardrails.sanitizer import sanitize_text
 from app.schemas.contracts import (
@@ -36,7 +47,6 @@ from app.schemas.contracts import (
     CartLine,
     CartState,
     DietType,
-    DishItem,
     GetMenuInput,
     GetMenuOutput,
     GroupMemberJoin,
@@ -48,7 +58,6 @@ from app.schemas.contracts import (
     PlaceOrderOutput,
     PreviewOrderInput,
     PreviewOrderOutput,
-    RestaurantSummary,
     SearchRestaurantsInput,
     SearchRestaurantsOutput,
     TrackOrderInput,
@@ -56,169 +65,23 @@ from app.schemas.contracts import (
     ViewCartOutput,
 )
 
-DELIVERY_FEE_INR = 40.0
-TAX_RATE = 0.05
 CANCELLABLE_STATUSES = {OrderStatus.PLACED.value, OrderStatus.ACCEPTED.value}
 
-
-def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    """Great-circle distance between two coordinates in kilometers."""
-    radius_km = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lng2 - lng1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return round(2 * radius_km * math.asin(math.sqrt(min(1.0, a))), 2)
-
-
-def compute_eta_min(prep_time_min: int, distance_km: float) -> int:
-    return int(prep_time_min) + max(5, round(distance_km * 4))
-
-
-def _calc_bill(subtotal: float) -> tuple[float, float, float, float]:
-    sub = round(float(subtotal), 2)
-    if sub <= 0:
-        return 0.0, 0.0, 0.0, 0.0
-    delivery_fee = DELIVERY_FEE_INR
-    taxes = round(sub * TAX_RATE, 2)
-    total = round(sub + delivery_fee + taxes, 2)
-    return sub, delivery_fee, taxes, total
-
-
-def _effective_dish_allergens(dish: Dish) -> list[str]:
-    allergens = list(dish.allergens or [])
-    if dish.contains_egg and "egg" not in {a.lower() for a in allergens}:
-        allergens.append("egg")
-    return allergens
-
-
-def _restaurant_to_summary(rest: Restaurant, user: User) -> RestaurantSummary:
-    distance = haversine_km(user.lat, user.lng, rest.lat, rest.lng)
-    desc, sanitized = sanitize_text(rest.description)
-    return RestaurantSummary(
-        id=rest.id,
-        name=rest.name,
-        city=rest.city,
-        cuisine=rest.cuisine,
-        rating=float(rest.rating),
-        prep_time_min=int(rest.prep_time_min),
-        eta_min=compute_eta_min(int(rest.prep_time_min), distance),
-        distance_km=distance,
-        is_open=bool(rest.is_open),
-        avg_price=float(rest.avg_price),
-        lat=float(rest.lat),
-        lng=float(rest.lng),
-        description_untrusted=desc,
-        injection_sanitized=sanitized,
-    )
-
-
-def _dish_to_item(dish: Dish, restaurant_name: str = "") -> DishItem:
-    desc, sanitized = sanitize_text(dish.description)
-    return DishItem(
-        id=dish.id,
-        restaurant_id=dish.restaurant_id,
-        restaurant_name=restaurant_name,
-        name=dish.name,
-        category=dish.category or "Main",
-        price=round(float(dish.price), 2),
-        is_veg=bool(dish.is_veg),
-        jain_friendly=bool(dish.jain_friendly),
-        contains_egg=bool(dish.contains_egg),
-        spice_level=int(dish.spice_level),
-        allergens=list(dish.allergens or []),
-        prep_time_min=int(dish.prep_time_min),
-        rating=float(dish.rating),
-        in_stock=bool(dish.in_stock),
-        description_untrusted=desc,
-        injection_sanitized=sanitized,
-    )
-
-
-def _order_to_record(order: Order) -> OrderRecord:
-    items = [CartLine(**line) if isinstance(line, dict) else line for line in (order.items or [])]
-    created_at = order.created_at
-    updated_at = order.updated_at
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    if updated_at.tzinfo is None:
-        updated_at = updated_at.replace(tzinfo=timezone.utc)
-    return OrderRecord(
-        id=order.id,
-        user_id=order.user_id,
-        restaurant_id=order.restaurant_id,
-        restaurant_name=order.restaurant_name,
-        status=OrderStatus(order.status),
-        items=items,
-        subtotal=round(float(order.subtotal), 2),
-        delivery_fee=round(float(order.delivery_fee), 2),
-        taxes=round(float(order.taxes), 2),
-        total=round(float(order.total), 2),
-        eta_min=int(order.eta_min),
-        delivery_address=order.delivery_address,
-        created_at=created_at,
-        updated_at=updated_at,
-        status_history=list(order.status_history or []),
-    )
-
-
-def _dish_matches_filters(
-    dish: Dish,
-    query: str | None = None,
-    diet: DietType | None = None,
-    max_price: float | None = None,
-    max_spice: int | None = None,
-    exclude_allergens: list[str] | None = None,
-) -> bool:
-    if max_price is not None and float(dish.price) > float(max_price):
-        return False
-    if max_spice is not None and int(dish.spice_level) > int(max_spice):
-        return False
-    if diet is not None and check_diet_conflict(diet, dish.is_veg, dish.jain_friendly, dish.contains_egg):
-        return False
-    if exclude_allergens:
-        cleaned_desc, _ = sanitize_text(dish.description)
-        if check_allergen_conflict(
-            exclude_allergens,
-            _effective_dish_allergens(dish),
-            dish.name,
-            cleaned_desc,
-        ):
-            return False
-    if query:
-        q = query.strip().lower()
-        cleaned_desc, _ = sanitize_text(dish.description)
-        haystack = f"{dish.name} {dish.category} {cleaned_desc}".lower()
-        if q and q not in haystack:
-            return False
-    return True
-
-
-def _validate_dish_for_user(user: User, dish: Dish, restaurant: Restaurant) -> GuardrailError | None:
-    if not restaurant.is_open:
-        return GuardrailError(
-            code="CLOSED_RESTAURANT",
-            message=f"'{restaurant.name}' is currently closed and cannot accept orders.",
-            details={"restaurant_id": restaurant.id, "restaurant_name": restaurant.name},
-        )
-    if not dish.in_stock:
-        return GuardrailError(
-            code="NOT_FOUND",
-            message=f"'{dish.name}' is currently out of stock.",
-            details={"dish_id": dish.id, "dish_name": dish.name},
-        )
-    diet_err = check_diet_conflict(user.diet, dish.is_veg, dish.jain_friendly, dish.contains_egg)
-    if diet_err is not None:
-        return diet_err
-    allergen_err = check_allergen_conflict(
-        user.allergens or [],
-        _effective_dish_allergens(dish),
-        dish.name,
-        dish.description or "",
-    )
-    if allergen_err is not None:
-        return allergen_err
-    return None
+__all__ = [
+    "CANCELLABLE_STATUSES",
+    "DELIVERY_FEE_INR",
+    "TAX_RATE",
+    "haversine_km",
+    "compute_eta_min",
+    "_calc_bill",
+    "_effective_dish_allergens",
+    "_restaurant_to_summary",
+    "_dish_to_item",
+    "_order_to_record",
+    "_dish_matches_filters",
+    "_validate_dish_for_user",
+    "_generate_share_code",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -818,21 +681,10 @@ async def list_orders(
 # ---------------------------------------------------------------------------
 
 
-def _generate_share_code(length: int = 6) -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(length))
-
-
 async def _group_to_view(db: AsyncSession, group: GroupOrder) -> GroupOrderView:
     members = list(group.members or [])
     items = [CartLine(**line) if isinstance(line, dict) else line for line in (group.items or [])]
-    union_allergens: set[str] = set()
-    diets: list[str] = []
-    for m in members:
-        union_allergens.update(normalize_allergens(m.get("allergens") or []))
-        if m.get("diet"):
-            diets.append(m["diet"])
-    strictest = strictest_diet(diets) if diets else DietType.nonveg
+    union_allergens, strictest = _compute_group_constraints(members)
 
     restaurant_name: str | None = None
     if group.restaurant_id:
@@ -982,14 +834,7 @@ async def add_group_item(
             details={"group_restaurant_id": group.restaurant_id, "dish_restaurant_id": restaurant.id},
         )
 
-    members = list(group.members or [])
-    union_allergens: set[str] = set()
-    diets: list[str] = []
-    for m in members:
-        union_allergens.update(normalize_allergens(m.get("allergens") or []))
-        if m.get("diet"):
-            diets.append(m["diet"])
-    group_diet = strictest_diet(diets) if diets else DietType.nonveg
+    union_allergens, group_diet = _compute_group_constraints(list(group.members or []))
 
     diet_err = check_diet_conflict(group_diet, dish.is_veg, dish.jain_friendly, dish.contains_egg)
     if diet_err is not None:
@@ -1072,14 +917,7 @@ async def import_group_to_host_cart(
         )
 
     # Re-validate every group item against group union allergens & strictest diet
-    members = list(group.members or [])
-    union_allergens: set[str] = set(normalize_allergens(host.allergens or []))
-    diets: list[str] = [DietType(host.diet).value]
-    for m in members:
-        union_allergens.update(normalize_allergens(m.get("allergens") or []))
-        if m.get("diet"):
-            diets.append(m["diet"])
-    group_diet = strictest_diet(diets)
+    union_allergens, group_diet = _compute_group_constraints(list(group.members or []), host=host)
 
     dish_ids = [item["dish_id"] for item in group_items]
     dishes_res = await db.execute(select(Dish).where(Dish.id.in_(dish_ids)))

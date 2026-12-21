@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -22,17 +23,33 @@ def _as_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def compute_cart_hash(items: list[CartLine], total: float) -> str:
-    """Compute SHA-256 hash over sorted `(dish_id, quantity, unit_price)` and rounded total."""
+def compute_cart_hash(
+    items: list[CartLine],
+    total: float,
+    user_id: str | None = None,
+) -> str:
+    """Compute SHA-256 hash over sorted `(dish_id, quantity, unit_price)`, total, and optional `user_id`."""
     canonical_items = sorted(
         (str(item.dish_id), int(item.quantity), round(float(item.unit_price), 2))
         for item in items
     )
-    payload = {
+    payload: dict[str, object] = {
         "items": canonical_items,
         "total": round(float(total), 2),
     }
+    if user_id is not None:
+        payload["user_id"] = str(user_id)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _bind_user_cart_hash(user_id: str, cart_hash: str) -> str:
+    """Bind `user_id` and `cart_hash` via SHA-256 so tokens cannot be cross-bound."""
+    encoded = json.dumps(
+        {"cart_hash": str(cart_hash), "user_id": str(user_id)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -44,13 +61,13 @@ async def issue_confirmation(
     high_value_required: bool,
     ttl_seconds: int | None = None,
 ) -> ConfirmationToken:
-    """Create and persist a short-lived single-use confirmation token bound to `cart_hash`."""
+    """Create and persist a short-lived single-use confirmation token bound to `user_id` + `cart_hash`."""
     ttl = int(ttl_seconds if ttl_seconds is not None else get_settings().confirmation_ttl_seconds)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
     token = ConfirmationToken(
         id=str(uuid.uuid4()),
         user_id=user_id,
-        cart_hash=cart_hash,
+        cart_hash=_bind_user_cart_hash(user_id, cart_hash),
         total=round(float(total), 2),
         high_value_required=bool(high_value_required),
         used=False,
@@ -114,7 +131,8 @@ async def consume_and_verify_confirmation(
             details={"confirmation_id": confirmation_id},
         )
 
-    if token.cart_hash != cart_hash:
+    bound_hash = _bind_user_cart_hash(user_id, cart_hash)
+    if not hmac.compare_digest(token.cart_hash, bound_hash):
         return GuardrailError(
             code="CART_MISMATCH",
             message="Your cart has changed since preview_order was called. Please preview the order again.",
@@ -122,7 +140,7 @@ async def consume_and_verify_confirmation(
         )
 
     threshold = float(get_settings().high_value_threshold_inr)
-    requires_high_value = bool(token.high_value_required) or float(token.total) > threshold
+    requires_high_value = bool(token.high_value_required) or round(float(token.total), 2) > threshold
     if requires_high_value and not high_value_confirmed:
         return GuardrailError(
             code="HIGH_VALUE_RECONFIRM_REQUIRED",
@@ -137,11 +155,13 @@ async def consume_and_verify_confirmation(
             },
         )
 
-    # Atomic single-use update to guard against concurrent replay
+    # Atomic single-use update bound to user_id and cart_hash to guard against concurrent replay
     update_res = await db.execute(
         update(ConfirmationToken)
         .where(
             ConfirmationToken.id == token.id,
+            ConfirmationToken.user_id == user_id,
+            ConfirmationToken.cart_hash == bound_hash,
             ConfirmationToken.used.is_(False),
         )
         .values(used=True)

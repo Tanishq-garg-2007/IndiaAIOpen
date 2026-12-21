@@ -36,11 +36,112 @@ PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
 }
 
 DEFAULT_TIMEOUT_SECONDS = 8.0
-_THOUGHT_RE = re.compile(r"<thought>.*?</thought>\s*", re.DOTALL | re.IGNORECASE)
+_THOUGHT_COMPLETE_RE = re.compile(r"<(thought|think)>.*?</\1>\s*", re.DOTALL | re.IGNORECASE)
+_THOUGHT_UNCLOSED_RE = re.compile(r"<(thought|think)>.*$", re.DOTALL | re.IGNORECASE)
+_OPEN_THOUGHT_RE = re.compile(r"<(thought|think)>", re.IGNORECASE)
+_OPEN_THOUGHT_TAGS = ("<thought>", "<think>")
+_FAILOVER_400_KEYWORDS = (
+    "tool",
+    "function",
+    "schema",
+    "json",
+    "stream_options",
+    "validation",
+    "parameters",
+    "argument",
+    "tool_use",
+    "payload",
+    "context_length",
+    "too large",
+)
 
 
 def _strip_thoughts(text: str) -> str:
-    return _THOUGHT_RE.sub("", text).strip()
+    """Remove complete or unclosed <thought>/<think> blocks from model text."""
+    cleaned = _THOUGHT_COMPLETE_RE.sub("", text or "")
+    cleaned = _THOUGHT_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _trailing_open_tag_prefix_len(text: str) -> int:
+    """Return length of the longest suffix matching a prefix of <thought> or <think>."""
+    lower = text.lower()
+    max_len = min(len(lower), max(len(t) for t in _OPEN_THOUGHT_TAGS) - 1)
+    for size in range(max_len, 0, -1):
+        suffix = lower[-size:]
+        if any(tag.startswith(suffix) for tag in _OPEN_THOUGHT_TAGS):
+            return size
+    return 0
+
+
+class _ThoughtStreamFilter:
+    """Stateful streaming filter preventing <thought>/<think> leaks across chunk boundaries."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_thought = False
+        self._active_tag = ""
+        self._after_close = False
+
+    def push(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        emitted: list[str] = []
+
+        while self._buf:
+            if self._in_thought:
+                close_tag = f"</{self._active_tag}>"
+                idx = self._buf.lower().find(close_tag)
+                if idx != -1:
+                    self._buf = self._buf[idx + len(close_tag) :]
+                    self._in_thought = False
+                    self._active_tag = ""
+                    self._after_close = True
+                    continue
+                keep = len(close_tag) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+
+            if self._after_close:
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    self._buf = ""
+                    break
+                self._buf = stripped
+                self._after_close = False
+
+            match = _OPEN_THOUGHT_RE.search(self._buf)
+            if match:
+                if match.start() > 0:
+                    emitted.append(self._buf[: match.start()])
+                self._in_thought = True
+                self._active_tag = match.group(1).lower()
+                self._buf = self._buf[match.end() :]
+                continue
+
+            hold = _trailing_open_tag_prefix_len(self._buf)
+            if hold > 0:
+                safe = self._buf[:-hold]
+                if safe:
+                    emitted.append(safe)
+                self._buf = self._buf[-hold:]
+                break
+
+            emitted.append(self._buf)
+            self._buf = ""
+
+        return "".join(emitted)
+
+    def flush(self) -> str:
+        if self._in_thought:
+            self._buf = ""
+            return ""
+        out = self._buf.lstrip() if self._after_close else self._buf
+        self._buf = ""
+        self._after_close = False
+        return out
 
 
 @dataclass(frozen=True)
@@ -143,11 +244,11 @@ def _is_failover_error(exc: Exception) -> bool:
             return True
         if status == 400:
             msg = str(exc).lower()
-            if any(k in msg for k in ("tool", "function", "schema", "json", "stream_options")):
+            if any(k in msg for k in _FAILOVER_400_KEYWORDS):
                 return True
     if isinstance(exc, BadRequestError):
         msg = str(exc).lower()
-        if any(k in msg for k in ("tool", "function", "schema", "json", "stream_options", "validation", "parameters")):
+        if any(k in msg for k in _FAILOVER_400_KEYWORDS):
             return True
     return False
 
@@ -298,6 +399,7 @@ class LLMRouter:
                 await client.close()
 
         summary = "; ".join(f"{a['provider']}/{a['model_id']}: {a['error']}" for a in attempts)
+        logger.error("All configured LLM tiers failed: %s", summary)
         raise RuntimeError(f"All configured LLM tiers failed: {summary}") from last_error
 
     async def _call_non_streaming(
@@ -347,6 +449,7 @@ class LLMRouter:
             stream = await client.chat.completions.create(**kwargs, stream=True)
 
         content_parts: list[str] = []
+        thought_filter = _ThoughtStreamFilter()
         tc_buffers: dict[int, dict[str, str]] = {}
         ttft_ms = 0.0
         prompt_tokens = 0
@@ -361,14 +464,17 @@ class LLMRouter:
                 continue
             delta = chunk.choices[0].delta
             if delta.content:
-                if ttft_ms == 0.0:
-                    ttft_ms = (time.perf_counter() - t0) * 1000.0
                 content_parts.append(delta.content)
-                await on_token(delta.content)
+                visible = thought_filter.push(delta.content)
+                if visible:
+                    if ttft_ms == 0.0:
+                        ttft_ms = (time.perf_counter() - t0) * 1000.0
+                    await on_token(visible)
             for tc_delta in delta.tool_calls or []:
                 if ttft_ms == 0.0:
                     ttft_ms = (time.perf_counter() - t0) * 1000.0
-                buf = tc_buffers.setdefault(tc_delta.index, {"id": "", "name": "", "arguments": ""})
+                tc_index = tc_delta.index if tc_delta.index is not None else 0
+                buf = tc_buffers.setdefault(tc_index, {"id": "", "name": "", "arguments": ""})
                 if tc_delta.id:
                     buf["id"] = tc_delta.id
                 if tc_delta.function:
@@ -376,6 +482,12 @@ class LLMRouter:
                         buf["name"] += tc_delta.function.name
                     if tc_delta.function.arguments:
                         buf["arguments"] += tc_delta.function.arguments
+
+        trailing = thought_filter.flush()
+        if trailing:
+            if ttft_ms == 0.0:
+                ttft_ms = (time.perf_counter() - t0) * 1000.0
+            await on_token(trailing)
 
         if ttft_ms == 0.0:
             ttft_ms = (time.perf_counter() - t0) * 1000.0

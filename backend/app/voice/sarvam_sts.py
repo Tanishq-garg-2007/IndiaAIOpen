@@ -72,6 +72,13 @@ class SarvamSTSService:
             raise RuntimeError("SARVAM_API_KEY is not configured")
         return SarvamAI(api_subscription_key=self.api_key)
 
+    def _wrap_api_error(self, stage: str, exc: Exception) -> RuntimeError:
+        msg = str(exc).strip() or type(exc).__name__
+        lower = msg.lower()
+        if "429" in lower or "quota" in lower or "rate limit" in lower or "insufficient" in lower:
+            return RuntimeError(f"Sarvam {stage} quota or rate limit exceeded: {msg}")
+        return RuntimeError(f"Sarvam {stage} failed: {msg}")
+
     async def transcribe(
         self,
         audio_bytes: bytes,
@@ -80,6 +87,8 @@ class SarvamSTSService:
         language_code: str = "hi-IN",
     ) -> tuple[str, float]:
         """Transcribe Hinglish audio with saaras:v4 codemix. Returns (transcript, stt_ms)."""
+        if not audio_bytes:
+            raise ValueError("Audio upload must not be empty")
         client = self._require_client()
         terms = build_keyterms(keyterms)
         content_type = _guess_content_type(filename)
@@ -95,7 +104,13 @@ class SarvamSTSService:
             return (resp.transcript or "").strip()
 
         t0 = time.perf_counter()
-        transcript = await asyncio.to_thread(_call)
+        try:
+            transcript = await asyncio.to_thread(_call)
+        except (RuntimeError, ValueError):
+            raise
+        except Exception as exc:
+            logger.warning("Sarvam STT (%s) failed: %s", self.stt_model, exc)
+            raise self._wrap_api_error("STT", exc) from exc
         stt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return transcript, stt_ms
 
@@ -136,6 +151,12 @@ class SarvamSTSService:
                 chosen_speaker,
                 exc,
             )
-            audio_bytes = await asyncio.to_thread(_call, "bulbul:v3", "shubh")
+            try:
+                audio_bytes = await asyncio.to_thread(_call, "bulbul:v3", "shubh")
+            except Exception as fallback_exc:
+                logger.warning("Sarvam TTS fallback bulbul:v3/shubh failed: %s", fallback_exc)
+                raise self._wrap_api_error(
+                    f"TTS ({self.tts_model} and bulbul:v3 fallback)", fallback_exc
+                ) from fallback_exc
         tts_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return audio_bytes, tts_ms, "audio/wav"

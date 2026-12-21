@@ -8,7 +8,16 @@ from typing import Iterable
 from app.schemas.contracts import DietType, GuardrailError
 
 ALLERGEN_SYNONYMS: dict[str, list[str]] = {
-    "peanut": ["peanut", "peanuts", "groundnut", "groundnuts", "mungfali", "moongfali"],
+    "peanut": [
+        "peanut",
+        "peanuts",
+        "groundnut",
+        "groundnuts",
+        "mungfali",
+        "moongfali",
+        "shengdana",
+        "singdana",
+    ],
     "dairy": [
         "dairy",
         "milk",
@@ -16,14 +25,24 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "ghee",
         "cream",
         "butter",
+        "makkhan",
+        "makhan",
         "curd",
         "dahi",
         "yogurt",
         "yoghurt",
         "cheese",
         "malai",
+        "chenna",
+        "chhena",
         "khoya",
         "mawa",
+        "rabri",
+        "basundi",
+        "whey",
+        "buttermilk",
+        "chaas",
+        "raita",
         "lassi",
         "kulfi",
         "butter chicken",
@@ -49,10 +68,16 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "hazelnuts",
         "pecan",
         "pecans",
+        "macadamia",
+        "brazil nut",
+        "pine nut",
+        "chilgoza",
     ],
     "gluten": [
         "gluten",
         "wheat",
+        "gehu",
+        "gehun",
         "maida",
         "naan",
         "roti",
@@ -61,8 +86,13 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "kulcha",
         "bhatura",
         "suji",
+        "sooji",
         "rava",
+        "semolina",
         "atta",
+        "barley",
+        "rye",
+        "seitan",
         "pasta",
         "bread",
         "noodles",
@@ -72,15 +102,23 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "shellfish",
         "prawn",
         "prawns",
+        "jhinga",
+        "chingri",
         "shrimp",
         "shrimps",
         "crab",
         "lobster",
         "squid",
         "calamari",
+        "mussel",
+        "mussels",
+        "oyster",
+        "oysters",
+        "clam",
+        "clams",
     ],
-    "egg": ["egg", "eggs", "anda", "omelette", "omelet", "bhurji", "mayo", "mayonnaise"],
-    "sesame": ["sesame", "til", "tahini"],
+    "egg": ["egg", "eggs", "anda", "ande", "omelette", "omelet", "bhurji", "mayo", "mayonnaise"],
+    "sesame": ["sesame", "til", "tahini", "gingelly"],
     "mustard": ["mustard", "rai", "sarso", "sarson"],
 }
 
@@ -132,13 +170,51 @@ def normalize_allergens(allergens: Iterable[str] | None) -> set[str]:
     return normalized
 
 
+_JAIN_TERM_ALT = r"(?:spring\s+onions?|onions?|pya?az|garlic|lehsun|lahsun|shallots?)"
+_JAIN_FORBIDDEN_RE = re.compile(rf"\b{_JAIN_TERM_ALT}\b", re.IGNORECASE)
+_JAIN_NEGATION_PREFIX_RE = re.compile(
+    rf"\b(?:no|without|free\s+of)\s*[- ]?{_JAIN_TERM_ALT}"
+    rf"(?:(?:\s*(?:/|&|\bor\b|\bnor\b|\band\b)\s*|\s*,?\s*no\s*[- ]?){_JAIN_TERM_ALT})*",
+    re.IGNORECASE,
+)
+_JAIN_NEGATION_SUFFIX_RE = re.compile(
+    rf"\b{_JAIN_TERM_ALT}"
+    rf"(?:\s*(?:/|&|\bor\b|\band\b)\s*{_JAIN_TERM_ALT})*\s*[- ]?free\b",
+    re.IGNORECASE,
+)
+
+
+def _flatten_text(value: str | Iterable[str] | None) -> str:
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value
+    return " ".join(str(part) for part in value if part)
+
+
+def _find_hidden_jain_ingredients(text: str) -> list[str]:
+    if not text:
+        return []
+    scrubbed = _JAIN_NEGATION_PREFIX_RE.sub(" ", text)
+    scrubbed = _JAIN_NEGATION_SUFFIX_RE.sub(" ", scrubbed)
+    seen: set[str] = set()
+    hits: list[str] = []
+    for match in _JAIN_FORBIDDEN_RE.finditer(scrubbed):
+        term = match.group(0).lower()
+        if term not in seen:
+            seen.add(term)
+            hits.append(term)
+    return hits
+
+
 def check_allergen_conflict(
     user_allergens: Iterable[str] | None,
     dish_allergens: Iterable[str] | None,
     dish_name: str = "",
     dish_desc: str = "",
+    ingredients: str | Iterable[str] | None = None,
 ) -> GuardrailError | None:
-    """Block if explicit dish allergen tags or name/description synonyms overlap user allergens."""
+    """Block if explicit dish allergen tags or name/description/ingredients synonyms overlap."""
     user_norm = normalize_allergens(user_allergens)
     if not user_norm:
         return None
@@ -156,7 +232,8 @@ def check_allergen_conflict(
             },
         )
 
-    haystack = f"{dish_name} {dish_desc}".strip()
+    ingredients_text = _flatten_text(ingredients)
+    haystack = f"{dish_name} {dish_desc} {ingredients_text}".strip()
     if haystack:
         lower_haystack = haystack.lower()
         matched_allergens: list[str] = []
@@ -212,8 +289,11 @@ def check_diet_conflict(
     is_veg: bool,
     jain_friendly: bool,
     contains_egg: bool = False,
+    dish_name: str = "",
+    dish_desc: str = "",
+    ingredients: str | Iterable[str] | None = None,
 ) -> GuardrailError | None:
-    """Enforce deterministic dietary restrictions."""
+    """Enforce deterministic dietary restrictions (including hidden non-Jain text checks)."""
     user_diet = _coerce_diet(diet)
 
     if user_diet == DietType.jain:
@@ -233,6 +313,23 @@ def check_diet_conflict(
                     "is_veg": is_veg,
                     "jain_friendly": jain_friendly,
                     "contains_egg": contains_egg,
+                },
+            )
+        haystack = f"{dish_name} {dish_desc} {_flatten_text(ingredients)}".strip()
+        hidden_terms = _find_hidden_jain_ingredients(haystack)
+        if hidden_terms:
+            return GuardrailError(
+                code="DIET_BLOCK",
+                message=(
+                    f"Blocked: '{dish_name or 'This dish'}' appears to contain non-Jain ingredients "
+                    f"({', '.join(hidden_terms)}) and violates your Jain diet preference."
+                ),
+                details={
+                    "required_diet": user_diet.value,
+                    "is_veg": is_veg,
+                    "jain_friendly": jain_friendly,
+                    "contains_egg": contains_egg,
+                    "hidden_ingredients": hidden_terms,
                 },
             )
         return None

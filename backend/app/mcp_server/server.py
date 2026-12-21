@@ -62,6 +62,13 @@ async def _load_authenticated_user(db) -> User:
 # ---------------------------------------------------------------------------
 
 
+def _cap_description(obj: dict[str, Any], max_len: int = 200) -> None:
+    """Keep sanitized untrusted descriptions compact for MCP clients."""
+    desc = obj.get("description_untrusted")
+    if isinstance(desc, str) and len(desc) > max_len:
+        obj["description_untrusted"] = desc[: max_len - 3].rstrip() + "..."
+
+
 @mcp.tool(
     name="search_restaurants",
     description=(
@@ -80,7 +87,7 @@ async def search_restaurants(
     max_spice: Annotated[int | None, Field(ge=0, le=3)] = None,
     exclude_allergens: list[str] | None = None,
     only_open: bool = False,
-    limit: Annotated[int, Field(ge=1, le=20)] = 8,
+    limit: Annotated[int, Field(ge=1, le=8)] = 8,
 ) -> dict[str, Any]:
     params = SearchRestaurantsInput(
         query=query,
@@ -92,12 +99,15 @@ async def search_restaurants(
         max_spice=max_spice,
         exclude_allergens=exclude_allergens or [],
         only_open=only_open,
-        limit=limit,
+        limit=min(limit, 8),
     )
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.search_restaurants(db, user, params)
-    return output.model_dump(mode="json")
+    payload = output.model_dump(mode="json")
+    for rest in payload.get("restaurants", ()):
+        _cap_description(rest)
+    return payload
 
 
 @mcp.tool(
@@ -114,7 +124,7 @@ async def get_menu(
     max_price: Annotated[float | None, Field(gt=0)] = None,
     max_spice: Annotated[int | None, Field(ge=0, le=3)] = None,
     exclude_allergens: list[str] | None = None,
-    limit: Annotated[int, Field(ge=1, le=50)] = 15,
+    limit: Annotated[int, Field(ge=1, le=15)] = 15,
 ) -> dict[str, Any]:
     params = GetMenuInput(
         restaurant_id=restaurant_id,
@@ -123,12 +133,17 @@ async def get_menu(
         max_price=max_price,
         max_spice=max_spice,
         exclude_allergens=exclude_allergens or [],
-        limit=limit,
+        limit=min(limit, 15),
     )
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.get_menu(db, user, params)
-    return output.model_dump(mode="json")
+    payload = output.model_dump(mode="json")
+    if isinstance(payload.get("restaurant"), dict):
+        _cap_description(payload["restaurant"])
+    for dish in payload.get("dishes", ()):
+        _cap_description(dish)
+    return payload
 
 
 @mcp.tool(

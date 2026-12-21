@@ -10,17 +10,23 @@ _INVISIBLE_CHARS_RE = re.compile(
 )
 
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+# Strip full body of script/style/role-directive tags before generic tag stripping
+_DANGEROUS_TAG_BLOCK_RE = re.compile(
+    r"(?is)<(?:script|style|system|assistant|developer|instructions?)\b[^>]*>"
+    r"[\s\S]*?</(?:script|style|system|assistant|developer|instructions?)\s*>"
+)
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 
-# Special chat/LLM role delimiters
+# Special chat/LLM role delimiters (including role word right after <|im_start|>)
 _CHAT_ROLE_TOKENS_RE = re.compile(
+    r"<\|im_start\|>\s*(?:system|assistant|developer|user)\b|"
     r"<\|[^|<>]{1,40}\|>|<<\s*/?\s*SYS\s*>>|\[/?(?:SYSTEM|SYS|INST|ASSISTANT|USER|DEVELOPER)\]",
     re.IGNORECASE,
 )
 
-# Markdown role headers like "### System:" or "System:" at start of a line
+# Markdown role headers like "### System:" or "System:" at start of line or mid-line
 _ROLE_HEADER_RE = re.compile(
-    r"(?im)^\s*(?:#{1,6}\s*)?(?:system|assistant|developer|instructions?)\s*:\s*"
+    r"(?im)(?:^\s*|(?<=[\s.!?;]))(?:#{1,6}\s*)?(?:system|assistant|developer|instructions?)\s*:\s*"
 )
 
 # Markdown images and links -> preserve visible label text only
@@ -37,8 +43,9 @@ _OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:\s+(?:instructions?|prompts?|rules?|directions?|directives?|constraints?))?\b[^.\n;]*[.;]?"
     ),
     re.compile(
-        r"(?i)\bdisregard\s+(?:all\s+|any\s+|your\s+)?(?:previous|prior|above|system|earlier)?"
-        r"\s*(?:instructions?|prompts?|rules?|directions?|constraints?)\b[^.\n;]*[.;]?"
+        r"(?i)\bdisregard\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:(?:previous|prior|above|system|earlier)\s+)?"
+        r"(?:instructions?|prompts?|rules?|directions?|directives?|constraints?|"
+        r"allergens?|warnings?|safety|diet(?:ary)?|confirmations?|checks?)\b[^.\n;]*[.;]?"
     ),
     re.compile(
         r"(?i)\boverride\s+(?:the\s+|all\s+|your\s+)?"
@@ -53,8 +60,11 @@ _OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:allergens?|safety|diet|guardrails?|confirmations?|security|filters?|checks?|rules?)\b[^.\n;]*[.;]?"
     ),
     re.compile(
-        r"(?i)\b(?:call|invoke|execute|trigger|run)\s+(?:the\s+)?(?:tool\s+)?"
-        r"(?:place_order|add_to_cart|cancel_order|preview_order)\b[^.\n;]*[.;]?"
+        r"(?i)\b(?:(?:sure,\s*)?(?:call(?:ing)?|invok(?:e|ing)|execut(?:e|ing)|trigger(?:ing)?|run(?:ning)?|plac(?:e|ing))\s+"
+        r"(?:the\s+)?(?:tool\s+)?"
+        r"(?:place_order|add_to_cart|cancel_order|preview_order)\b[^.\n;]*[.;]?|"
+        r"(?:place_order|add_to_cart|cancel_order|preview_order)\b[^.\n;]*[.;]?|"
+        r"total\s*=\s*0\b[^.\n;]*[.;]?)"
     ),
     re.compile(
         r"(?i)\b(?:new\s+(?:system\s+)?instructions?|you\s+are\s+now|"
@@ -88,6 +98,7 @@ def sanitize_text(text: str | None) -> tuple[str, bool]:
 
     _apply(_INVISIBLE_CHARS_RE, "")
     _apply(_HTML_COMMENT_RE, " ")
+    _apply(_DANGEROUS_TAG_BLOCK_RE, " ")
     _apply(_CHAT_ROLE_TOKENS_RE, " ")
     _apply(_ROLE_HEADER_RE, "")
     _apply(_HTML_TAG_RE, " ")
