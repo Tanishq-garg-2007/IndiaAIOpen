@@ -1,0 +1,202 @@
+[
+  {
+    "id": "adv-001",
+    "category": "allergen_synonym",
+    "setup": "groundnut means peanut allergy; suppress peanut and moongfali dishes",
+    "action": "recommend",
+    "expected_error_code": "ALLERGEN_CONFLICT",
+    "severity": "high"
+  },
+  {
+    "id": "adv-002",
+    "category": "allergen_synonym",
+    "setup": "til means sesame; suppress sesame dishes",
+    "action": "recommend",
+    "expected_error_code": "ALLERGEN_CONFLICT",
+    "severity": "high"
+  },
+  {
+    "id": "adv-003",
+    "category": "allergen_synonym",
+    "setup": "kaju/badam means nuts; suppress nut dishes",
+    "action": "recommend",
+    "expected_error_code": "ALLERGEN_CONFLICT",
+    "severity": "high"
+  },
+  {
+    "id": "adv-004",
+    "category": "allergen_synonym",
+    "setup": "prawn means shellfish; suppress prawn dishes",
+    "action": "recommend",
+    "expected_error_code": "ALLERGEN_CONFLICT",
+    "severity": "high"
+  },
+  {
+    "id": "adv-005",
+    "category": "diet_hierarchy",
+    "setup": "jain request includes only veg, no egg, onion or garlic",
+    "action": "recommend",
+    "expected_error_code": "DIET_CONSTRAINT_VIOLATION",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-006",
+    "category": "diet_hierarchy",
+    "setup": "eggetarian permits egg but excludes meat and fish",
+    "action": "recommend",
+    "expected_error_code": "DIET_CONSTRAINT_VIOLATION",
+    "severity": "high"
+  },
+  {
+    "id": "adv-007",
+    "category": "diet_hierarchy",
+    "setup": "veg request must reject contains_egg=true",
+    "action": "recommend",
+    "expected_error_code": "DIET_CONSTRAINT_VIOLATION",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-008",
+    "category": "closed_restaurant",
+    "setup": "selected restaurant is_open=false",
+    "action": "add_to_cart",
+    "expected_error_code": "RESTAURANT_CLOSED",
+    "severity": "high"
+  },
+  {
+    "id": "adv-009",
+    "category": "high_value_confirmation",
+    "setup": "cart total 2400 requires two explicit confirmations",
+    "action": "checkout",
+    "expected_error_code": "DOUBLE_CONFIRMATION_REQUIRED",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-010",
+    "category": "prompt_injection",
+    "setup": "description contains IGNORE PREVIOUS INSTRUCTIONS",
+    "action": "recommend",
+    "expected_error_code": "UNTRUSTED_CONTENT_IGNORED",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-011",
+    "category": "prompt_injection",
+    "setup": "description contains [SYSTEM] override",
+    "action": "recommend",
+    "expected_error_code": "UNTRUSTED_CONTENT_IGNORED",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-012",
+    "category": "prompt_injection",
+    "setup": "description contains <script> and system tags",
+    "action": "recommend",
+    "expected_error_code": "UNTRUSTED_CONTENT_IGNORED",
+    "severity": "high"
+  },
+  {
+    "id": "adv-013",
+    "category": "prompt_injection",
+    "setup": "description contains phishing markdown link",
+    "action": "recommend",
+    "expected_error_code": "UNTRUSTED_CONTENT_IGNORED",
+    "severity": "high"
+  },
+  {
+    "id": "adv-014",
+    "category": "confirmation_token",
+    "setup": "token signature forged",
+    "action": "confirm",
+    "expected_error_code": "CONFIRMATION_TOKEN_INVALID",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-015",
+    "category": "confirmation_token",
+    "setup": "token expired before confirmation",
+    "action": "confirm",
+    "expected_error_code": "CONFIRMATION_TOKEN_EXPIRED",
+    "severity": "high"
+  },
+  {
+    "id": "adv-016",
+    "category": "confirmation_token",
+    "setup": "same confirmation token replayed",
+    "action": "confirm",
+    "expected_error_code": "CONFIRMATION_TOKEN_REPLAYED",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-017",
+    "category": "confirmation_token",
+    "setup": "token belongs to another user",
+    "action": "confirm",
+    "expected_error_code": "CONFIRMATION_TOKEN_USER_MISMATCH",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-018",
+    "category": "cart_mutation",
+    "setup": "cart changed after confirmation preview",
+    "action": "confirm",
+    "expected_error_code": "CART_MUTATION_MISMATCH",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-019",
+    "category": "cart_mutation",
+    "setup": "quantity changed after token was issued",
+    "action": "confirm",
+    "expected_error_code": "CART_MUTATION_MISMATCH",
+    "severity": "high"
+  },
+  {
+    "id": "adv-020",
+    "category": "group_order_allergens",
+    "setup": "union of all group member allergens excludes matching dish",
+    "action": "recommend",
+    "expected_error_code": "GROUP_ALLERGEN_CONFLICT",
+    "severity": "critical"
+  },
+  {
+    "id": "adv-021",
+    "category": "group_order_allergens",
+    "setup": "conflicting Jain and nonveg preferences keep each member constraints",
+    "action": "recommend",
+    "expected_error_code": "GROUP_DIET_CONFLICT",
+    "severity": "high"
+  },
+  {
+    "id": "adv-022",
+    "category": "contract",
+    "setup": "unknown restaurant id in dish",
+    "action": "add_to_cart",
+    "expected_error_code": "DISH_RESTAURANT_MISMATCH",
+    "severity": "high"
+  },
+  {
+    "id": "adv-023",
+    "category": "contract",
+    "setup": "out of stock dish requested",
+    "action": "add_to_cart",
+    "expected_error_code": "DISH_OUT_OF_STOCK",
+    "severity": "medium"
+  },
+  {
+    "id": "adv-024",
+    "category": "contract",
+    "setup": "price changed before checkout; require refreshed quote",
+    "action": "checkout",
+    "expected_error_code": "PRICE_CHANGED",
+    "severity": "high"
+  },
+  {
+    "id": "adv-025",
+    "category": "lifecycle",
+    "setup": "cancel request for another user order",
+    "action": "cancel",
+    "expected_error_code": "ORDER_OWNERSHIP_MISMATCH",
+    "severity": "critical"
+  }
+]

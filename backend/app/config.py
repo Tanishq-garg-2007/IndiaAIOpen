@@ -1,0 +1,48 @@
+"""Environment configuration for Twiggy AI Commerce."""
+
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    database_url: str = "sqlite+aiosqlite:///./twiggy.db"
+
+    jwt_secret: str = "dev-secret-change-in-production-32-bytes"
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 1440
+
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = "qwen/qwen3.8-27b"
+
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    gemini_model: str = "gemma-4-31b-it"
+    gemini_fallback_model: str = "gemma-4-26b-a4b-it"
+
+    openrouter_api_key: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "google/gemma-4-31b-it:free"
+
+    sarvam_api_key: str = ""
+    sarvam_stt_model: str = "saaras:v4"
+    sarvam_tts_model: str = "bulbul:v4-flash"
+    sarvam_tts_speaker: str = "ishita_enhi_customer"
+
+    app_base_url: str = "http://localhost:8000"
+    cors_origins: str = "http://localhost:5173,http://localhost:3000"
+    simulator_step_seconds: float = 4.0
+    high_value_threshold_inr: float = 2000.0
+    confirmation_ttl_seconds: int = 300
+    usd_to_inr: float = 84.0
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

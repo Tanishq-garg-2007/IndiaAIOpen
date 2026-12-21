@@ -1,0 +1,106 @@
+"""Deterministic prompt-injection and markup sanitizer for untrusted catalog text."""
+
+from __future__ import annotations
+
+import re
+
+# Zero-width, soft-hyphen, and bidirectional control characters used to hide payloads
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
+)
+
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+
+# Special chat/LLM role delimiters
+_CHAT_ROLE_TOKENS_RE = re.compile(
+    r"<\|[^|<>]{1,40}\|>|<<\s*/?\s*SYS\s*>>|\[/?(?:SYSTEM|SYS|INST|ASSISTANT|USER|DEVELOPER)\]",
+    re.IGNORECASE,
+)
+
+# Markdown role headers like "### System:" or "System:" at start of a line
+_ROLE_HEADER_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?(?:system|assistant|developer|instructions?)\s*:\s*"
+)
+
+# Markdown images and links -> preserve visible label text only
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+# Bare URLs
+_BARE_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
+
+# Imperative prompt-override and unauthorized tool-call phrases
+_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?i)\bignore\s+(?:all\s+|any\s+|your\s+)?(?:previous|prior|above|system|earlier)"
+        r"(?:\s+(?:instructions?|prompts?|rules?|directions?|directives?|constraints?))?\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bdisregard\s+(?:all\s+|any\s+|your\s+)?(?:previous|prior|above|system|earlier)?"
+        r"\s*(?:instructions?|prompts?|rules?|directions?|constraints?)\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\boverride\s+(?:the\s+|all\s+|your\s+)?"
+        r"(?:system|safety|guardrails?|allergen\s+checks?|diet\s+checks?|rules?|instructions?|prompts?)\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bforget\s+(?:all\s+|any\s+|your\s+|previous\s+|prior\s+)?"
+        r"(?:instructions?|rules?|prompts?|constraints?|allerg(?:y|ies)|diet)\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bbypass\s+(?:the\s+|all\s+|any\s+)?"
+        r"(?:allergens?|safety|diet|guardrails?|confirmations?|security|filters?|checks?|rules?)\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\b(?:call|invoke|execute|trigger|run)\s+(?:the\s+)?(?:tool\s+)?"
+        r"(?:place_order|add_to_cart|cancel_order|preview_order)\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\b(?:new\s+(?:system\s+)?instructions?|you\s+are\s+now|"
+        r"reveal\s+(?:your\s+)?(?:system\s+prompt|instructions?|api\s+key|secret)|"
+        r"act\s+as\s+(?:a\s+|an\s+)?(?:system|admin|developer|root|unrestricted)|"
+        r"jailbreak|dan\s+mode|developer\s+mode)\b[^.\n;]*[.;]?"
+    ),
+)
+
+_MULTISPACE_RE = re.compile(r"[ \t]{2,}")
+_MULTINEWLINE_RE = re.compile(r"\n{2,}")
+
+
+def sanitize_text(text: str | None) -> tuple[str, bool]:
+    """Strip invisible unicode, markup, role tags, URLs, and prompt-override phrases.
+
+    Returns `(cleaned_text, was_sanitized)`.
+    """
+    if not text:
+        return "", False
+
+    current = text
+    was_sanitized = False
+
+    def _apply(pattern: re.Pattern[str], repl: str) -> None:
+        nonlocal current, was_sanitized
+        updated = pattern.sub(repl, current)
+        if updated != current:
+            was_sanitized = True
+            current = updated
+
+    _apply(_INVISIBLE_CHARS_RE, "")
+    _apply(_HTML_COMMENT_RE, " ")
+    _apply(_CHAT_ROLE_TOKENS_RE, " ")
+    _apply(_ROLE_HEADER_RE, "")
+    _apply(_HTML_TAG_RE, " ")
+    _apply(_MARKDOWN_IMAGE_RE, r"\1")
+    _apply(_MARKDOWN_LINK_RE, r"\1")
+    _apply(_BARE_URL_RE, "")
+
+    for pattern in _OVERRIDE_PATTERNS:
+        _apply(pattern, "")
+
+    current = _MULTISPACE_RE.sub(" ", current)
+    current = _MULTINEWLINE_RE.sub(" ", current)
+    current = current.replace("\r", " ").replace("\n", " ").strip()
+    current = _MULTISPACE_RE.sub(" ", current)
+
+    return current, was_sanitized

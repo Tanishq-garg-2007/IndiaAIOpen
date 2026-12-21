@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+node_modules/
+frontend/dist/
+evals/results.json.tmp

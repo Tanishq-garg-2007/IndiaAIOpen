@@ -1,0 +1,370 @@
+"""Locked shared Pydantic contracts for Commerce API, Guardrails, MCP tools, and Genie."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class DietType(str, Enum):
+    veg = "veg"
+    jain = "jain"
+    eggetarian = "eggetarian"
+    nonveg = "nonveg"
+
+
+class OrderStatus(str, Enum):
+    PLACED = "PLACED"
+    ACCEPTED = "ACCEPTED"
+    PREPARING = "PREPARING"
+    OUT_FOR_DELIVERY = "OUT_FOR_DELIVERY"
+    DELIVERED = "DELIVERED"
+    CANCELLED = "CANCELLED"
+
+
+CITIES = ("Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune")
+
+
+# ---------------------------------------------------------------------------
+# Auth & User Profile
+# ---------------------------------------------------------------------------
+
+
+class UserProfile(BaseModel):
+    id: str
+    email: str
+    name: str
+    city: str = "Bengaluru"
+    address: str = "Indiranagar, Bengaluru"
+    lat: float = 12.9716
+    lng: float = 77.5946
+    diet: DietType = DietType.veg
+    allergens: list[str] = Field(default_factory=list)
+    budget: float = 500.0
+
+
+class EvalTokenRequest(BaseModel):
+    diet: DietType = DietType.veg
+    allergens: list[str] = Field(default_factory=list)
+    city: str = "Bengaluru"
+    budget: float = Field(default=500.0, gt=0)
+
+
+class EvalTokenResponse(BaseModel):
+    token: str
+    user_id: str | None = None
+
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str = Field(min_length=6)
+    name: str = "Twiggy User"
+    city: str = "Bengaluru"
+    address: str = ""
+    lat: float | None = None
+    lng: float | None = None
+    diet: DietType = DietType.veg
+    allergens: list[str] = Field(default_factory=list)
+    budget: float = Field(default=500.0, gt=0)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AuthResponse(BaseModel):
+    token: str
+    user: UserProfile
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str | None = None
+    city: str | None = None
+    address: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    diet: DietType | None = None
+    allergens: list[str] | None = None
+    budget: float | None = Field(default=None, gt=0)
+
+
+# ---------------------------------------------------------------------------
+# Guardrail Errors & Telemetry
+# ---------------------------------------------------------------------------
+
+
+class GuardrailError(BaseModel):
+    code: Literal[
+        "ALLERGEN_BLOCK",
+        "DIET_BLOCK",
+        "CLOSED_RESTAURANT",
+        "BUDGET_WARNING",
+        "HIGH_VALUE_RECONFIRM_REQUIRED",
+        "INVALID_CONFIRMATION",
+        "EXPIRED_CONFIRMATION",
+        "CART_MISMATCH",
+        "UNAUTHORIZED_USER",
+        "EMPTY_CART",
+        "NOT_FOUND",
+        "CANNOT_CANCEL",
+    ]
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class TurnTelemetry(BaseModel):
+    provider: str = ""
+    model_id: str = ""
+    fallback_used: bool = False
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    estimated_cost_inr: float = 0.0
+    stt_ms: float = 0.0
+    llm_ttft_ms: float = 0.0
+    mcp_tool_ms: float = 0.0
+    tts_ms: float = 0.0
+    total_turn_ms: float = 0.0
+    tool_calls_count: int = 0
+    guardrail_blocks_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Core Domain Entities (sanitized untrusted text isolated in `untrusted_*` or data keys)
+# ---------------------------------------------------------------------------
+
+
+class RestaurantSummary(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    rating: float
+    prep_time_min: int
+    eta_min: int
+    distance_km: float
+    is_open: bool
+    avg_price: float
+    lat: float
+    lng: float
+    description_untrusted: str = ""
+    injection_sanitized: bool = False
+
+
+class DishItem(BaseModel):
+    id: str
+    restaurant_id: str
+    restaurant_name: str = ""
+    name: str
+    category: str = "Main"
+    price: float
+    is_veg: bool
+    jain_friendly: bool
+    contains_egg: bool = False
+    spice_level: int = Field(ge=0, le=3, description="0=mild, 1=medium, 2=spicy, 3=extra spicy")
+    allergens: list[str] = Field(default_factory=list)
+    prep_time_min: int = 20
+    rating: float = 4.0
+    in_stock: bool = True
+    description_untrusted: str = ""
+    injection_sanitized: bool = False
+
+
+class CartLine(BaseModel):
+    dish_id: str
+    dish_name: str
+    restaurant_id: str
+    restaurant_name: str
+    quantity: int
+    unit_price: float
+    line_total: float
+    is_veg: bool
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str] = Field(default_factory=list)
+    added_by: str = "host"
+
+
+class CartState(BaseModel):
+    user_id: str
+    restaurant_id: str | None = None
+    restaurant_name: str | None = None
+    items: list[CartLine] = Field(default_factory=list)
+    subtotal: float = 0.0
+    delivery_fee: float = 0.0
+    taxes: float = 0.0
+    total: float = 0.0
+    eta_min: int = 0
+    cart_hash: str = ""
+    budget_warning: str | None = None
+    high_value_required: bool = False
+    union_allergens: list[str] = Field(default_factory=list)
+
+
+class ConfirmationTokenInfo(BaseModel):
+    confirmation_id: str
+    user_id: str
+    cart_hash: str
+    total: float
+    expires_at: datetime
+    high_value_required: bool = False
+
+
+class OrderRecord(BaseModel):
+    id: str
+    user_id: str
+    restaurant_id: str
+    restaurant_name: str
+    status: OrderStatus
+    items: list[CartLine]
+    subtotal: float
+    delivery_fee: float
+    taxes: float
+    total: float
+    eta_min: int
+    delivery_address: str
+    created_at: datetime
+    updated_at: datetime
+    status_history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 8 Required MCP Tool Input / Output Schemas
+# ---------------------------------------------------------------------------
+
+
+class SearchRestaurantsInput(BaseModel):
+    query: str | None = None
+    city: str | None = None
+    cuisine: str | None = None
+    diet: DietType | None = None
+    max_price: float | None = Field(default=None, gt=0)
+    min_rating: float | None = Field(default=None, ge=0, le=5)
+    max_spice: int | None = Field(default=None, ge=0, le=3)
+    exclude_allergens: list[str] = Field(default_factory=list)
+    only_open: bool = False
+    limit: int = Field(default=8, ge=1, le=20)
+
+
+class SearchRestaurantsOutput(BaseModel):
+    restaurants: list[RestaurantSummary]
+    total_found: int
+    applied_filters: dict[str, Any] = Field(default_factory=dict)
+
+
+class GetMenuInput(BaseModel):
+    restaurant_id: str
+    query: str | None = None
+    diet: DietType | None = None
+    max_price: float | None = Field(default=None, gt=0)
+    max_spice: int | None = Field(default=None, ge=0, le=3)
+    exclude_allergens: list[str] = Field(default_factory=list)
+    limit: int = Field(default=15, ge=1, le=50)
+
+
+class GetMenuOutput(BaseModel):
+    restaurant: RestaurantSummary
+    dishes: list[DishItem]
+    total_dishes: int
+    blocked_note: str | None = None
+
+
+class AddToCartInput(BaseModel):
+    dish_id: str
+    quantity: int = Field(default=1, ge=1, le=20)
+    replace_existing: bool = False
+    set_exact_quantity: bool = False
+
+
+class AddToCartOutput(BaseModel):
+    ok: bool
+    cart: CartState | None = None
+    error: GuardrailError | None = None
+    warning: str | None = None
+
+
+class ViewCartOutput(BaseModel):
+    cart: CartState
+
+
+class PreviewOrderInput(BaseModel):
+    address: str | None = None
+    budget_override: float | None = Field(default=None, gt=0)
+
+
+class PreviewOrderOutput(BaseModel):
+    ok: bool
+    confirmation_id: str | None = None
+    expires_at: datetime | None = None
+    cart: CartState | None = None
+    high_value_reconfirm_required: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    error: GuardrailError | None = None
+
+
+class PlaceOrderInput(BaseModel):
+    confirmation_id: str
+    high_value_confirmed: bool = False
+
+
+class PlaceOrderOutput(BaseModel):
+    ok: bool
+    order: OrderRecord | None = None
+    error: GuardrailError | None = None
+
+
+class TrackOrderInput(BaseModel):
+    order_id: str
+
+
+class TrackOrderOutput(BaseModel):
+    ok: bool
+    order: OrderRecord | None = None
+    error: GuardrailError | None = None
+
+
+class CancelOrderInput(BaseModel):
+    order_id: str
+    reason: str = "User requested cancellation"
+
+
+class CancelOrderOutput(BaseModel):
+    ok: bool
+    order: OrderRecord | None = None
+    error: GuardrailError | None = None
+
+
+# ---------------------------------------------------------------------------
+# Group Order & Chat
+# ---------------------------------------------------------------------------
+
+
+class GroupMemberJoin(BaseModel):
+    name: str
+    diet: DietType = DietType.veg
+    allergens: list[str] = Field(default_factory=list)
+
+
+class GroupOrderView(BaseModel):
+    share_code: str
+    host_user_id: str
+    restaurant_id: str | None = None
+    restaurant_name: str | None = None
+    members: list[dict[str, Any]] = Field(default_factory=list)
+    items: list[CartLine] = Field(default_factory=list)
+    union_allergens: list[str] = Field(default_factory=list)
+    strictest_diet: DietType = DietType.nonveg
+    subtotal: float = 0.0
+    total: float = 0.0
+    status: str = "OPEN"
+
+
+class ChatRequest(BaseModel):
+    message: str
+    conversation_id: str | None = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    voice_mode: bool = False
