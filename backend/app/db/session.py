@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -15,24 +17,52 @@ from sqlalchemy.ext.asyncio import (
 from app.config import get_settings
 from app.db.models import Base
 
+_SSL_REQUIRED_MODES = {"require", "verify-ca", "verify-full"}
+
+
+def _extract_pg_query(url: str) -> tuple[str, str]:
+    """Strip asyncpg-incompatible query params and return (clean_url, sslmode)."""
+    parts = urlsplit(url)
+    if not parts.query:
+        return url, ""
+    sslmode = ""
+    filtered: list[tuple[str, str]] = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        kl = k.lower()
+        if kl == "sslmode":
+            sslmode = v.strip().lower()
+            continue
+        if kl == "channel_binding":
+            continue
+        filtered.append((k, v))
+    cleaned = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
+    return cleaned, sslmode
+
 
 def _normalize_database_url(url: str) -> str:
     if url.startswith("postgres://"):
-        return url.replace("postgres://", "postgresql+asyncpg://", 1)
-    if url.startswith("postgresql://") and "+asyncpg" not in url:
-        return url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    if url.startswith("sqlite://") and "+aiosqlite" not in url:
-        return url.replace("sqlite://", "sqlite+aiosqlite://", 1)
+        url = url.replace("postgres://", "postgresql+asyncpg://", 1)
+    elif url.startswith("postgresql://") and "+asyncpg" not in url:
+        url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    elif url.startswith("sqlite://") and "+aiosqlite" not in url:
+        url = url.replace("sqlite://", "sqlite+aiosqlite://", 1)
+    if url.startswith("postgresql+asyncpg://"):
+        url, _ = _extract_pg_query(url)
     return url
 
 
 def _build_engine(url: str) -> AsyncEngine:
+    sslmode = ""
+    if url.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
+        _, sslmode = _extract_pg_query(url)
     normalized = _normalize_database_url(url)
     kwargs: dict[str, Any] = {"future": True}
     if normalized.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
     else:
         kwargs["pool_pre_ping"] = True
+        if sslmode in _SSL_REQUIRED_MODES:
+            kwargs["connect_args"] = {"ssl": "require"}
     return create_async_engine(normalized, **kwargs)
 
 
@@ -51,5 +81,15 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db() -> None:
+    def _create_and_migrate(sync_conn: Any) -> None:
+        Base.metadata.create_all(sync_conn)
+        inspector = inspect(sync_conn)
+        if inspector.has_table("confirmation_tokens"):
+            cols = {c["name"] for c in inspector.get_columns("confirmation_tokens")}
+            if "delivery_address" not in cols:
+                sync_conn.execute(
+                    text("ALTER TABLE confirmation_tokens ADD COLUMN delivery_address VARCHAR(500)")
+                )
+
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_create_and_migrate)

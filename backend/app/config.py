@@ -1,11 +1,15 @@
 """Environment configuration for Twiggy AI Commerce."""
 
 from functools import lru_cache
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=_ENV_FILE, env_file_encoding="utf-8", extra="ignore")
 
     database_url: str = "sqlite+aiosqlite:///./twiggy.db"
 
@@ -14,10 +18,12 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 1440
 
     groq_api_key: str = ""
+    groq_api_keys: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_model: str = "qwen/qwen3.8-27b"
 
     gemini_api_key: str = ""
+    gemini_api_keys: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     gemini_model: str = "gemma-4-31b-it"
     gemini_fallback_model: str = "gemma-4-26b-a4b-it"
@@ -32,6 +38,7 @@ class Settings(BaseSettings):
     sarvam_tts_speaker: str = "ishita_enhi_customer"
 
     app_base_url: str = "http://localhost:8000"
+    mcp_in_process: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
     simulator_step_seconds: float = 4.0
     high_value_threshold_inr: float = 2000.0

@@ -60,6 +60,7 @@ async def issue_confirmation(
     total: float,
     high_value_required: bool,
     ttl_seconds: int | None = None,
+    delivery_address: str | None = None,
 ) -> ConfirmationToken:
     """Create and persist a short-lived single-use confirmation token bound to `user_id` + `cart_hash`."""
     ttl = int(ttl_seconds if ttl_seconds is not None else get_settings().confirmation_ttl_seconds)
@@ -70,6 +71,7 @@ async def issue_confirmation(
         cart_hash=_bind_user_cart_hash(user_id, cart_hash),
         total=round(float(total), 2),
         high_value_required=bool(high_value_required),
+        delivery_address=delivery_address,
         used=False,
         expires_at=expires_at,
     )
@@ -85,6 +87,7 @@ async def consume_and_verify_confirmation(
     confirmation_id: str,
     cart_hash: str,
     high_value_confirmed: bool = False,
+    auto_commit: bool = True,
 ) -> GuardrailError | None:
     """Verify and atomically consume a confirmation token.
 
@@ -166,7 +169,10 @@ async def consume_and_verify_confirmation(
         )
         .values(used=True)
     )
-    await db.commit()
+    if auto_commit:
+        await db.commit()
+    else:
+        await db.flush()
     if update_res.rowcount != 1:
         return GuardrailError(
             code="INVALID_CONFIRMATION",

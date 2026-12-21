@@ -156,6 +156,7 @@ class ConfirmationToken(Base):
     cart_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     total: Mapped[float] = mapped_column(Float, nullable=False)
     high_value_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    delivery_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

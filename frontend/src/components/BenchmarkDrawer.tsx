@@ -60,8 +60,16 @@ export function BenchmarkDrawer({ open, onClose, latestTelemetry }: BenchmarkDra
 
   const benchmarkColumns =
     benchmarkRows.length > 0
-      ? Array.from(new Set(benchmarkRows.flatMap((r) => Object.keys(r)))).slice(0, 7)
+      ? Array.from(new Set([
+          ...['clarification_accuracy', 'multi_turn_success_rate', 'answered_success_rate', 'overall_success_rate', 'direct_guardrail_blocks'],
+          ...benchmarkRows.flatMap((r) => Object.keys(r)),
+        ])).filter((col) => benchmarkRows.some((row) => col in row))
       : [];
+
+  const evaluationMetrics = ['clarification_accuracy', 'multi_turn_success_rate', 'answered_success_rate', 'overall_success_rate', 'direct_guardrail_blocks'];
+  const resultsObject = benchmarks?.results && !Array.isArray(benchmarks.results) && typeof benchmarks.results === 'object'
+    ? benchmarks.results as Record<string, unknown>
+    : benchmarks as unknown as Record<string, unknown> | null;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-stone-900/30 backdrop-blur-[1px]">
@@ -184,7 +192,15 @@ export function BenchmarkDrawer({ open, onClose, latestTelemetry }: BenchmarkDra
               <Coins className="h-3.5 w-3.5 text-orange-500" /> LLM Benchmark Comparison
             </h3>
             {benchmarks?.available ? (
-              benchmarkRows.length > 0 ? (
+              <>
+              {resultsObject && evaluationMetrics.some((key) => key in resultsObject) && (
+                <div className="mb-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {evaluationMetrics.filter((key) => key in resultsObject).map((key) => (
+                    <MetricCard key={key} label={key.replace(/_/g, ' ')} value={formatMetric(resultsObject[key])} />
+                  ))}
+                </div>
+              )}
+              {benchmarkRows.length > 0 ? (
                 <div className="overflow-x-auto rounded-xl border border-stone-200">
                   <table className="min-w-full divide-y divide-stone-200 text-xs">
                     <thead className="bg-stone-50">
@@ -216,7 +232,8 @@ export function BenchmarkDrawer({ open, onClose, latestTelemetry }: BenchmarkDra
                 <pre className="max-h-72 overflow-auto rounded-xl border border-stone-200 bg-stone-50 p-3 font-mono text-[10px] text-stone-700">
                   {JSON.stringify(benchmarks, null, 2)}
                 </pre>
-              )
+              )}
+              </>
             ) : (
               <div className="rounded-xl border border-dashed border-stone-200 p-4 text-xs text-stone-500">
                 No benchmark results yet. Run the eval harness to populate <code>evals/results.json</code>.

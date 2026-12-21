@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import secrets
 import string
 from datetime import timezone
@@ -28,6 +29,27 @@ from app.schemas.contracts import (
 
 DELIVERY_FEE_INR = 40.0
 TAX_RATE = 0.05
+
+_QUERY_FILLER_WORDS = frozenset(
+    {
+        "dish",
+        "dishes",
+        "food",
+        "item",
+        "items",
+        "me",
+        "the",
+        "a",
+        "an",
+        "some",
+        "any",
+        "with",
+        "please",
+        "order",
+        "find",
+        "get",
+    }
+)
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -62,7 +84,11 @@ def _effective_dish_allergens(dish: Dish) -> list[str]:
     return allergens
 
 
-def _restaurant_to_summary(rest: Restaurant, user: User) -> RestaurantSummary:
+def _restaurant_to_summary(
+    rest: Restaurant,
+    user: User,
+    matching_dishes: list[dict[str, Any]] | None = None,
+) -> RestaurantSummary:
     distance = haversine_km(user.lat, user.lng, rest.lat, rest.lng)
     desc, sanitized = sanitize_text(rest.description)
     return RestaurantSummary(
@@ -80,7 +106,45 @@ def _restaurant_to_summary(rest: Restaurant, user: User) -> RestaurantSummary:
         lng=float(rest.lng),
         description_untrusted=desc,
         injection_sanitized=sanitized,
+        matching_dishes=list(matching_dishes or []),
     )
+
+
+def _is_dish_safe_for_user(user: User, dish: Dish) -> bool:
+    """Return True when dish passes the user's diet and allergen checks."""
+    cleaned_desc, _ = sanitize_text(dish.description)
+    if check_diet_conflict(
+        user.diet,
+        dish.is_veg,
+        dish.jain_friendly,
+        dish.contains_egg,
+        dish_name=dish.name,
+        dish_desc=cleaned_desc,
+    ):
+        return False
+    if check_allergen_conflict(
+        user.allergens or [],
+        _effective_dish_allergens(dish),
+        dish.name,
+        cleaned_desc,
+    ):
+        return False
+    return True
+
+
+def _dish_to_compact_match(dish: Dish) -> dict[str, Any]:
+    """Compact sanitized dish summary embedded in RestaurantSummary.matching_dishes."""
+    name, _ = sanitize_text(dish.name)
+    return {
+        "dish_id": dish.id,
+        "name": name or dish.name,
+        "price": round(float(dish.price), 2),
+        "spice_level": int(dish.spice_level),
+        "prep_time_min": int(dish.prep_time_min),
+        "is_veg": bool(dish.is_veg),
+        "jain_friendly": bool(dish.jain_friendly),
+        "allergens": _effective_dish_allergens(dish),
+    }
 
 
 def _dish_to_item(dish: Dish, restaurant_name: str = "") -> DishItem:
@@ -96,7 +160,7 @@ def _dish_to_item(dish: Dish, restaurant_name: str = "") -> DishItem:
         jain_friendly=bool(dish.jain_friendly),
         contains_egg=bool(dish.contains_egg),
         spice_level=int(dish.spice_level),
-        allergens=list(dish.allergens or []),
+        allergens=_effective_dish_allergens(dish),
         prep_time_min=int(dish.prep_time_min),
         rating=float(dish.rating),
         in_stock=bool(dish.in_stock),
@@ -139,28 +203,43 @@ def _dish_matches_filters(
     max_price: float | None = None,
     max_spice: int | None = None,
     exclude_allergens: list[str] | None = None,
+    min_spice: int | None = None,
 ) -> bool:
     if max_price is not None and float(dish.price) > float(max_price):
         return False
     if max_spice is not None and int(dish.spice_level) > int(max_spice):
         return False
-    if diet is not None and check_diet_conflict(diet, dish.is_veg, dish.jain_friendly, dish.contains_egg):
+    if min_spice is not None and int(dish.spice_level) < int(min_spice):
         return False
-    if exclude_allergens:
+    cleaned_desc = ""
+    if diet is not None or exclude_allergens or query:
         cleaned_desc, _ = sanitize_text(dish.description)
-        if check_allergen_conflict(
-            exclude_allergens,
-            _effective_dish_allergens(dish),
-            dish.name,
-            cleaned_desc,
-        ):
-            return False
+    if diet is not None and check_diet_conflict(
+        diet,
+        dish.is_veg,
+        dish.jain_friendly,
+        dish.contains_egg,
+        dish_name=dish.name,
+        dish_desc=cleaned_desc,
+    ):
+        return False
+    if exclude_allergens and check_allergen_conflict(
+        exclude_allergens,
+        _effective_dish_allergens(dish),
+        dish.name,
+        cleaned_desc,
+    ):
+        return False
     if query:
-        q = query.strip().lower()
-        cleaned_desc, _ = sanitize_text(dish.description)
-        haystack = f"{dish.name} {dish.category} {cleaned_desc}".lower()
-        if q and q not in haystack:
-            return False
+        tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", query.lower())
+            if tok not in _QUERY_FILLER_WORDS
+        ]
+        if tokens:
+            haystack = f"{dish.name} {dish.category or ''} {cleaned_desc}".lower()
+            if not all(tok in haystack for tok in tokens):
+                return False
     return True
 
 
@@ -177,14 +256,22 @@ def _validate_dish_for_user(user: User, dish: Dish, restaurant: Restaurant) -> G
             message=f"'{dish.name}' is currently out of stock.",
             details={"dish_id": dish.id, "dish_name": dish.name},
         )
-    diet_err = check_diet_conflict(user.diet, dish.is_veg, dish.jain_friendly, dish.contains_egg)
+    cleaned_desc, _ = sanitize_text(dish.description)
+    diet_err = check_diet_conflict(
+        user.diet,
+        dish.is_veg,
+        dish.jain_friendly,
+        dish.contains_egg,
+        dish_name=dish.name,
+        dish_desc=cleaned_desc,
+    )
     if diet_err is not None:
         return diet_err
     allergen_err = check_allergen_conflict(
         user.allergens or [],
         _effective_dish_allergens(dish),
         dish.name,
-        dish.description or "",
+        cleaned_desc,
     )
     if allergen_err is not None:
         return allergen_err

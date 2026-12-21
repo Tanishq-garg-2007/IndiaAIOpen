@@ -20,9 +20,36 @@ export function VoiceConsole({
 }: VoiceConsoleProps) {
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
+  const [hint, setHint] = useState('');
+  const startedAtRef = useRef(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+
+  async function isSilent(blob: Blob): Promise<boolean> {
+    if (!blob.size) return true;
+    try {
+      const context = new AudioContext();
+      try {
+        const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+        let energy = 0;
+        let samples = 0;
+        for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+          const data = decoded.getChannelData(channel);
+          const stride = Math.max(1, Math.floor(data.length / 12000));
+          for (let i = 0; i < data.length; i += stride) {
+            energy += data[i] * data[i];
+            samples++;
+          }
+        }
+        return samples === 0 || Math.sqrt(energy / samples) < 0.008;
+      } finally {
+        await context.close();
+      }
+    } catch {
+      return blob.size < 1200;
+    }
+  }
 
   async function startRecording() {
     if (disabled || processing || recording) return;
@@ -31,6 +58,7 @@ export function VoiceConsole({
       return;
     }
     try {
+      setHint('');
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -47,13 +75,19 @@ export function VoiceConsole({
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
         const blob = new Blob(chunksRef.current, { type: mimeType || 'audio/webm' });
-        if (blob.size < 200) {
-          onVoiceError('Recording was too short. Hold/click and speak your order.');
+        const durationMs = performance.now() - startedAtRef.current;
+        if (blob.size < 200 || durationMs < 300) {
+          setHint('Speak for at least 300 ms, then try again.');
+          return;
+        }
+        if (await isSilent(blob)) {
+          setHint('No speech detected. Try speaking a little louder.');
           return;
         }
         await uploadAudio(blob);
       };
       recorder.start();
+      startedAtRef.current = performance.now();
       recorderRef.current = recorder;
       setRecording(true);
     } catch (err) {
@@ -83,7 +117,8 @@ export function VoiceConsole({
           const binary = atob(res.audio_base64);
           const bytes = new Uint8Array(binary.length);
           for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          const audioBlob = new Blob([bytes], { type: res.audio_mime_type || 'audio/wav' });
+          const mimeType = res.audio_mime_type === 'audio/mpeg' ? 'audio/mpeg' : 'audio/wav';
+          const audioBlob = new Blob([bytes], { type: mimeType });
           const url = URL.createObjectURL(audioBlob);
           const audio = new Audio(url);
           audio.onended = () => URL.revokeObjectURL(url);
@@ -109,6 +144,7 @@ export function VoiceConsole({
   }
 
   return (
+    <div className="relative">
     <button
       type="button"
       onClick={recording ? stopRecording : startRecording}
@@ -130,5 +166,7 @@ export function VoiceConsole({
         <Mic className="h-4 w-4" />
       )}
     </button>
+    {hint && <span role="status" className="absolute right-0 top-full z-10 mt-1 w-52 rounded-lg bg-stone-900 px-2 py-1 text-[11px] text-white">{hint}</span>}
+    </div>
   );
 }

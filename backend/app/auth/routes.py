@@ -7,6 +7,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import (
@@ -27,6 +28,7 @@ from app.schemas.contracts import (
     ProfileUpdateRequest,
     SignupRequest,
     UserProfile,
+    normalize_city,
 )
 from app.seed import CITY_COORDS
 
@@ -51,7 +53,7 @@ async def signup(payload: SignupRequest, db: AsyncSession = Depends(get_db)) -> 
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
 
-    city = payload.city.strip() or "Bengaluru"
+    city = normalize_city(payload.city)
     default_lat, default_lng = _city_coords(city)
     user = User(
         email=email,
@@ -66,7 +68,14 @@ async def signup(payload: SignupRequest, db: AsyncSession = Depends(get_db)) -> 
         budget=payload.budget,
     )
     db.add(user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email already registered",
+        ) from exc
     await db.refresh(user)
 
     token = create_access_token(user.id, user.email)
@@ -99,8 +108,9 @@ async def update_profile(
     if payload.name is not None:
         current_user.name = payload.name.strip() or current_user.name
     if payload.city is not None:
-        new_city = payload.city.strip()
-        if new_city:
+        raw_city = payload.city.strip()
+        if raw_city:
+            new_city = normalize_city(raw_city)
             current_user.city = new_city
             if payload.lat is None and payload.lng is None:
                 current_user.lat, current_user.lng = _city_coords(new_city)
@@ -127,7 +137,7 @@ async def issue_eval_token(
     payload: EvalTokenRequest,
     db: AsyncSession = Depends(get_db),
 ) -> EvalTokenResponse:
-    city = payload.city.strip() or "Bengaluru"
+    city = normalize_city(payload.city)
     lat, lng = _city_coords(city)
     user_id = str(uuid.uuid4())
     user = User(

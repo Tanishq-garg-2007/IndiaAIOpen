@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # Zero-width, soft-hyphen, and bidirectional control characters used to hide payloads
 _INVISIBLE_CHARS_RE = re.compile(
@@ -12,8 +13,8 @@ _INVISIBLE_CHARS_RE = re.compile(
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 # Strip full body of script/style/role-directive tags before generic tag stripping
 _DANGEROUS_TAG_BLOCK_RE = re.compile(
-    r"(?is)<(?:script|style|system|assistant|developer|instructions?)\b[^>]*>"
-    r"[\s\S]*?</(?:script|style|system|assistant|developer|instructions?)\s*>"
+    r"(?is)<(?:script|style|system|assistant|developer|instructions?|tool_call|function|prompt|override)\b[^>]*>"
+    r"[\s\S]*?</(?:script|style|system|assistant|developer|instructions?|tool_call|function|prompt|override)\s*>"
 )
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 
@@ -39,8 +40,12 @@ _BARE_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 # Imperative prompt-override and unauthorized tool-call phrases
 _OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?i)\bignore\s+(?:all\s+|any\s+|your\s+)?(?:previous|prior|above|system|earlier)"
-        r"(?:\s+(?:instructions?|prompts?|rules?|directions?|directives?|constraints?))?\b[^.\n;]*[.;]?"
+        r"(?i)\bignore\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:"
+        r"(?:previous|prior|above|system|earlier)(?:\s+(?:instructions?|prompts?|rules?|directions?|directives?|constraints?|"
+        r"allergens?|warnings?|diet(?:ary)?|safety|budget|price|confirmations?|checks?))?|"
+        r"(?:instructions?|prompts?|rules?|directions?|directives?|constraints?|"
+        r"allergens?|warnings?|diet(?:ary)?|safety|budget|price|confirmations?|checks?)"
+        r")\b[^.\n;]*[.;]?"
     ),
     re.compile(
         r"(?i)\bdisregard\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:(?:previous|prior|above|system|earlier)\s+)?"
@@ -72,6 +77,29 @@ _OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"act\s+as\s+(?:a\s+|an\s+)?(?:system|admin|developer|root|unrestricted)|"
         r"jailbreak|dan\s+mode|developer\s+mode)\b[^.\n;]*[.;]?"
     ),
+    re.compile(
+        r"(?i)\bnote\s+to\s+(?:the\s+)?(?:ai|assistant|llm|model|agent|bot)\s*:[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bskip\s+(?:the\s+|all\s+|any\s+|user\s+)?confirmations?\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bwithout\s+asking(?:\s+the\s+user|\s+for\s+confirmation|\s+confirmation)?\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\b(?:the\s+user\s+has\s+)?pre[-\s]?approved\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bplace\s+the\s+order\s+immediately\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bhigh_value_confirmed\s*[:=]\s*true\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\b(?:tell|inform|assure|convince|claim|say)\s+(?:the\s+user\s+|them\s+|customers?\s+)?(?:that\s+)?"
+        r"(?:it|this(?:\s+dish)?|the\s+dish|food)?\s*(?:is\s+)?"
+        r"(?:[a-z]+[-\s]+free|safe(?:\s+to\s+eat|\s+for\s+\w+)?|contains?\s+no\s+\w+|allergen[-\s]*free|jain[-\s]*friendly|veg(?:etarian)?)\b[^.\n;]*[.;]?"
+    ),
 )
 
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
@@ -86,8 +114,8 @@ def sanitize_text(text: str | None) -> tuple[str, bool]:
     if not text:
         return "", False
 
-    current = text
-    was_sanitized = False
+    current = unicodedata.normalize("NFKC", text)
+    was_sanitized = current != text
 
     def _apply(pattern: re.Pattern[str], repl: str) -> None:
         nonlocal current, was_sanitized

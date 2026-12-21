@@ -7,7 +7,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.config import get_settings
 from app.db.models import Order
@@ -63,13 +63,20 @@ async def _simulate_order(order_id: str, user_id: str, step_seconds: float) -> N
         for next_status, note in STATUS_PROGRESSION:
             await asyncio.sleep(max(0.05, step_seconds))
             async with AsyncSessionLocal() as db:
-                result = await db.execute(select(Order).where(Order.id == order_id))
-                order = result.scalar_one_or_none()
-                if order is None or order.status in TERMINAL_STATUSES:
+                result = await db.execute(
+                    select(
+                        Order.status,
+                        Order.status_history,
+                        Order.restaurant_name,
+                        Order.eta_min,
+                    ).where(Order.id == order_id)
+                )
+                row = result.one_or_none()
+                if row is None or row.status in TERMINAL_STATUSES:
                     return
 
                 now = datetime.now(timezone.utc)
-                history = list(order.status_history or [])
+                history = list(row.status_history or [])
                 history.append(
                     {
                         "status": next_status.value,
@@ -77,19 +84,31 @@ async def _simulate_order(order_id: str, user_id: str, step_seconds: float) -> N
                         "note": note,
                     }
                 )
-                order.status = next_status.value
-                order.status_history = history
-                order.updated_at = now
+                upd = await db.execute(
+                    update(Order)
+                    .where(
+                        Order.id == order_id,
+                        Order.status == row.status,
+                        Order.status.notin_(TERMINAL_STATUSES),
+                    )
+                    .values(
+                        status=next_status.value,
+                        status_history=history,
+                        updated_at=now,
+                    )
+                )
                 await db.commit()
+                if upd.rowcount != 1:
+                    return
 
                 broadcaster.publish(
                     user_id,
                     {
                         "event": "order_status",
-                        "order_id": order.id,
-                        "restaurant_name": order.restaurant_name,
+                        "order_id": order_id,
+                        "restaurant_name": row.restaurant_name,
                         "status": next_status.value,
-                        "eta_min": order.eta_min,
+                        "eta_min": row.eta_min,
                         "updated_at": now.isoformat(),
                         "note": note,
                         "status_history": history,

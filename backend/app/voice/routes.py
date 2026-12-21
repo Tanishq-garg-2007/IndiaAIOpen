@@ -11,15 +11,15 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.genie import GenieAgent
 from app.agent.llm_router import log_telemetry
 from app.auth.security import get_current_user
-from app.db.models import Restaurant, User
+from app.db.models import Dish, Restaurant, User
 from app.db.session import get_db
-from app.voice.sarvam_sts import SarvamSTSService, build_keyterms
+from app.voice.sarvam_sts import MAX_SPOKEN_WORDS, SarvamSTSService, build_keyterms
 
 logger = logging.getLogger(__name__)
 
@@ -40,18 +40,51 @@ def _extract_bearer(request: Request) -> str | None:
 
 
 async def _get_city_keyterms(db: AsyncSession, city: str) -> list[str]:
-    stmt = (
+    city_norm = (city or "").strip().lower()
+    if not city_norm:
+        return build_keyterms([])
+
+    rest_stmt = (
         select(Restaurant.name, Restaurant.cuisine)
-        .where(Restaurant.city == city)
+        .where(func.lower(Restaurant.city) == city_norm)
+        .order_by(Restaurant.is_open.desc(), Restaurant.rating.desc())
         .limit(40)
     )
-    rows = (await db.execute(stmt)).all()
-    dynamic: list[str] = []
-    for name, cuisine in rows:
+    rest_rows = (await db.execute(rest_stmt)).all()
+
+    dish_stmt = (
+        select(Dish.name)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(func.lower(Restaurant.city) == city_norm, Dish.in_stock.is_(True))
+        .order_by(Dish.rating.desc(), Dish.name.asc())
+        .limit(60)
+    )
+    dish_rows = (await db.execute(dish_stmt)).scalars().all()
+
+    cuisines: list[str] = []
+    restaurants: list[str] = []
+    for name, cuisine in rest_rows:
         if cuisine:
-            dynamic.append(str(cuisine))
+            cuisines.append(str(cuisine))
         if name:
-            dynamic.append(str(name))
+            restaurants.append(str(name))
+    dishes = [str(d) for d in dish_rows if d]
+
+    # Balance cuisines, popular dishes, and restaurant names inside the 50-keyterm cap.
+    def _dedupe_cap(items: list[str], cap: int) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in items:
+            t = raw.strip()
+            k = t.lower()
+            if t and k not in seen:
+                seen.add(k)
+                out.append(t)
+                if len(out) >= cap:
+                    break
+        return out
+
+    dynamic = _dedupe_cap(cuisines, 10) + _dedupe_cap(dishes, 18) + _dedupe_cap(restaurants, 22)
     return build_keyterms(dynamic)
 
 
@@ -146,13 +179,53 @@ async def voice_turn(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    if not (transcript or "").strip():
+        total_turn_ms = round((time.perf_counter() - turn_t0) * 1000.0, 2)
+        retry_reply = "I didn't catch that. Please try speaking again."
+        telem = {
+            "provider": "",
+            "model_id": "",
+            "fallback_used": False,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "estimated_cost_inr": 0.0,
+            "stt_ms": stt_ms,
+            "llm_ttft_ms": 0.0,
+            "mcp_tool_ms": 0.0,
+            "tts_ms": 0.0,
+            "total_turn_ms": total_turn_ms,
+            "tool_calls_count": 0,
+            "guardrail_blocks_count": 0,
+            "empty_transcript": True,
+        }
+        return {
+            "transcript": "",
+            "reply": retry_reply,
+            "audio_base64": None,
+            "audio_mime": "audio/mpeg",
+            "audio_mime_type": "audio/mpeg",
+            "tts_error": None,
+            "stt_ms": stt_ms,
+            "llm_ttft_ms": 0.0,
+            "mcp_tool_ms": 0.0,
+            "tts_ms": 0.0,
+            "total_turn_ms": total_turn_ms,
+            "keyterms_count": len(keyterms),
+            "conversation_id": conversation_id,
+            "tool_trace": [],
+            "preview": None,
+            "order": None,
+            "telemetry": telem,
+        }
+
     agent = GenieAgent()
     token = _extract_bearer(request)
     try:
         genie_result = await agent.run_turn(
             db=db,
             user=user,
-            message=transcript or "Hello",
+            message=transcript.strip(),
             history=parsed_history,
             conversation_id=conversation_id,
             voice_mode=True,
@@ -169,7 +242,7 @@ async def voice_turn(
 
     reply_text = genie_result.get("reply", "")
     audio_b64: str | None = None
-    mime_type = "audio/wav"
+    mime_type = "audio/mpeg"
     tts_ms = 0.0
     tts_error: str | None = None
     if reply_text:
@@ -177,6 +250,7 @@ async def voice_turn(
             tts_bytes, tts_ms, mime_type = await sts.synthesize(
                 text=reply_text,
                 language_code=language_code,
+                max_words=MAX_SPOKEN_WORDS,
             )
             audio_b64 = base64.b64encode(tts_bytes).decode("ascii")
         except Exception as exc:
@@ -212,6 +286,7 @@ async def voice_turn(
         "transcript": transcript,
         "reply": reply_text,
         "audio_base64": audio_b64,
+        "audio_mime": mime_type,
         "audio_mime_type": mime_type,
         "tts_error": tts_error,
         "stt_ms": stt_ms,

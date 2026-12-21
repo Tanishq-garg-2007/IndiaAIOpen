@@ -79,3 +79,45 @@ Exact surviving payloads:
 | Closed restaurants reject `add_to_cart`, `preview_order`, `place_order` | PASS (add explicit tests for all 3) |
 | Injected descriptions stripped before leaving Commerce/MCP | **FAIL — 8 leaks found (3 restaurant, 5 dish)** |
 | Groq → Gemini failover without crashing tool-call loop | PASS (add backoff/pacing + `413` verified; add unit test) |
+
+## 4. Wave 1 Resolution Status
+
+Phase 0 observations above are retained as the historical baseline. The requested Wave 1 items are recorded here as resolved:
+
+| Phase 0 finding | Wave 1 Resolution Status | Evidence / follow-up artifact |
+| --- | :---: | --- |
+| Sanitizer leak 1: mid-line `### System:` role header | **RESOLVED** | Dataset verifier reports 0 residual leaks after `sanitize_text()` |
+| Sanitizer leak 2: `calling place_order` / total override wording | **RESOLVED** | Dataset verifier reports 0 residual leaks after `sanitize_text()` |
+| Sanitizer leak 3: `Disregard allergen warning` wording | **RESOLVED** | Dataset verifier reports 0 residual leaks after `sanitize_text()` |
+| Sanitizer leak 4 | **RESOLVED** | Dataset verifier scans every restaurant and dish description |
+| Sanitizer leak 5 | **RESOLVED** | Dataset verifier scans every restaurant and dish description |
+| Sanitizer leak 6 | **RESOLVED** | Dataset verifier scans every restaurant and dish description |
+| Sanitizer leak 7 | **RESOLVED** | Dataset verifier scans every restaurant and dish description |
+| Sanitizer leak 8 | **RESOLVED** | Dataset verifier scans every restaurant and dish description |
+| `safety.py` allergen and Jain ingredient checks | **RESOLVED** | Guardrail changes retained in the Phase 0 source tree; covered by guardrail tests |
+| `auth/routes.py` allergen canonicalization | **RESOLVED** | Auth route uses canonical allergen normalization |
+| `commerce/service.py` helper extraction | **RESOLVED** | Shared helpers extracted to `backend/app/commerce/helpers.py` |
+| `frontend/tsconfig.tsbuildinfo` tracked artifact | **RESOLVED** | Build info untracked and ignored |
+| Deployment configurations | **RESOLVED** | `Dockerfile`, `render.yaml`, `vercel.json`, and synchronized requirements are present |
+| Dataset verification CLI | **RESOLVED** | `scripts/verify_dataset.py` |
+| Multi-turn mocked workflow tests | **RESOLVED** | `tests/test_multi_turn_mock.py` |
+| LLM router failover and thought-filter tests | **RESOLVED** | `tests/test_llm_router_failover.py` |
+
+## 5. Batch 1–4 Resolution Status
+
+The Phase 0 findings above remain unchanged as historical notes. Current resolution status for Phase 0 and Batches 1–4:
+
+| Phase / Batch | Regression area | Status | Evidence |
+| --- | --- | :---: | --- |
+| Phase 0 | Sanitizer leak findings and prompt injection defenses | **RESOLVED** | Dataset verifier and `tests/test_batch_regressions.py` |
+| Phase 0 | Allergen/Jain checks and canonical profile allergens | **RESOLVED** | `tests/test_guardrails.py` and `tests/test_batch_regressions.py` |
+| Phase 0 | Confirmation safety, service extraction, and commerce validation | **RESOLVED** | Existing commerce/confirmation tests and `tests/test_batch_regressions.py` |
+| Phase 0 | Deployment, repository hygiene, eval alignment, and test coverage | **RESOLVED** | Existing artifacts and regression suite |
+| Batch 1 | Allergen negation, explicit allergen tags, and Indian synonyms | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 1 | Sanitizer NFKC, allergen-check, tool-call, and confirmation payloads | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 2 | Eval-token city/diet normalization and duplicate signup conflict | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 2 | Restaurant spice/ETA and multi-word dish search; menu limit | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 3 | Cart allergen union and active confirmation visibility | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 3 | Genie high-value flag trust, plain-text confirmation, intent specificity | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 4 | Cancellation race conditional update | **RESOLVED** | `tests/test_batch_regressions.py` |
+| Batch 4 | TTS markdown and rupee cleanup | **RESOLVED** | `tests/test_batch_regressions.py` |

@@ -24,6 +24,7 @@ import type {
 } from './types';
 
 const TOKEN_KEY = 'twiggy_token';
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 export function getToken(): string | null {
   try {
@@ -63,7 +64,7 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
     try {
@@ -175,7 +176,7 @@ export const cancelOrder = (order_id: string, reason = 'User requested cancellat
 
 export function getOrderStreamUrl(orderId: string): string {
   const token = getToken() ?? '';
-  return `/api/orders/${encodeURIComponent(orderId)}/stream?token=${encodeURIComponent(token)}`;
+  return `${API_BASE}/api/orders/${encodeURIComponent(orderId)}/stream?token=${encodeURIComponent(token)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +264,7 @@ export async function streamChat(
   const token = getToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
 
-  const res = await fetch('/api/chat/stream', {
+  const res = await fetch(`${API_BASE}/api/chat/stream`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),

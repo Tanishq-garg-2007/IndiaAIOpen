@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class DietType(str, Enum):
@@ -26,6 +26,63 @@ class OrderStatus(str, Enum):
 
 
 CITIES = ("Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune")
+
+CITY_ALIASES: dict[str, str] = {
+    "bangalore": "Bengaluru",
+    "blr": "Bengaluru",
+    "bombay": "Mumbai",
+    "new delhi": "Delhi",
+    "ncr": "Delhi",
+    "madras": "Chennai",
+    "poona": "Pune",
+    "hyd": "Hyderabad",
+}
+
+_DIET_ALIASES: dict[str, str] = {
+    "veg": "veg",
+    "vegetarian": "veg",
+    "pure veg": "veg",
+    "pure-veg": "veg",
+    "jain": "jain",
+    "jain-friendly": "jain",
+    "jain_friendly": "jain",
+    "jain friendly": "jain",
+    "egg": "eggetarian",
+    "eggetarian": "eggetarian",
+    "eggitarian": "eggetarian",
+    "egg-friendly": "eggetarian",
+    "egg_friendly": "eggetarian",
+    "nonveg": "nonveg",
+    "non-veg": "nonveg",
+    "non_veg": "nonveg",
+    "non veg": "nonveg",
+    "non-vegetarian": "nonveg",
+    "non vegetarian": "nonveg",
+}
+
+
+def normalize_city(city: str) -> str:
+    """Normalize common Indian city aliases to canonical seeded city names."""
+    cleaned = (city or "").strip()
+    if not cleaned:
+        return "Bengaluru"
+    low = cleaned.lower()
+    if low in CITY_ALIASES:
+        return CITY_ALIASES[low]
+    for canonical in CITIES:
+        if canonical.lower() == low:
+            return canonical
+    return cleaned
+
+
+def normalize_diet_value(value: Any) -> Any:
+    """Normalize common diet string aliases before Pydantic enum validation."""
+    if value is None or isinstance(value, DietType):
+        return value
+    if isinstance(value, str):
+        key = value.strip().lower()
+        return _DIET_ALIASES.get(key, key)
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +109,11 @@ class EvalTokenRequest(BaseModel):
     city: str = "Bengaluru"
     budget: float = Field(default=500.0, gt=0)
 
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
+
 
 class EvalTokenResponse(BaseModel):
     token: str
@@ -69,6 +131,11 @@ class SignupRequest(BaseModel):
     diet: DietType = DietType.veg
     allergens: list[str] = Field(default_factory=list)
     budget: float = Field(default=500.0, gt=0)
+
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
 
 
 class LoginRequest(BaseModel):
@@ -90,6 +157,11 @@ class ProfileUpdateRequest(BaseModel):
     diet: DietType | None = None
     allergens: list[str] | None = None
     budget: float | None = Field(default=None, gt=0)
+
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +225,7 @@ class RestaurantSummary(BaseModel):
     lng: float
     description_untrusted: str = ""
     injection_sanitized: bool = False
+    matching_dishes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DishItem(BaseModel):
@@ -165,13 +238,14 @@ class DishItem(BaseModel):
     is_veg: bool
     jain_friendly: bool
     contains_egg: bool = False
-    spice_level: int = Field(ge=0, le=3, description="0=mild, 1=medium, 2=spicy, 3=extra spicy")
+    spice_level: int = Field(ge=0, le=5, description="0=none, 1=mild, 2=light-medium, 3=medium, 4=spicy, 5=extra spicy")
     allergens: list[str] = Field(default_factory=list)
     prep_time_min: int = 20
     rating: float = 4.0
     in_stock: bool = True
     description_untrusted: str = ""
     injection_sanitized: bool = False
+    matching_dishes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CartLine(BaseModel):
@@ -205,15 +279,6 @@ class CartState(BaseModel):
     union_allergens: list[str] = Field(default_factory=list)
 
 
-class ConfirmationTokenInfo(BaseModel):
-    confirmation_id: str
-    user_id: str
-    cart_hash: str
-    total: float
-    expires_at: datetime
-    high_value_required: bool = False
-
-
 class OrderRecord(BaseModel):
     id: str
     user_id: str
@@ -239,15 +304,24 @@ class OrderRecord(BaseModel):
 
 class SearchRestaurantsInput(BaseModel):
     query: str | None = None
+    dish_query: str | None = None
+    include_matching_dishes: bool = True
     city: str | None = None
     cuisine: str | None = None
     diet: DietType | None = None
     max_price: float | None = Field(default=None, gt=0)
     min_rating: float | None = Field(default=None, ge=0, le=5)
-    max_spice: int | None = Field(default=None, ge=0, le=3)
+    min_spice: int | None = Field(default=None, ge=0, le=5)
+    max_spice: int | None = Field(default=None, ge=0, le=5)
+    max_eta_min: int | None = Field(default=None, gt=0)
     exclude_allergens: list[str] = Field(default_factory=list)
     only_open: bool = False
-    limit: int = Field(default=8, ge=1, le=20)
+    limit: int = Field(default=8, ge=1, le=50)
+
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
 
 
 class SearchRestaurantsOutput(BaseModel):
@@ -261,9 +335,15 @@ class GetMenuInput(BaseModel):
     query: str | None = None
     diet: DietType | None = None
     max_price: float | None = Field(default=None, gt=0)
-    max_spice: int | None = Field(default=None, ge=0, le=3)
+    min_spice: int | None = Field(default=None, ge=0, le=5)
+    max_spice: int | None = Field(default=None, ge=0, le=5)
     exclude_allergens: list[str] = Field(default_factory=list)
     limit: int = Field(default=15, ge=1, le=50)
+
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
 
 
 class GetMenuOutput(BaseModel):
@@ -289,6 +369,8 @@ class AddToCartOutput(BaseModel):
 
 class ViewCartOutput(BaseModel):
     cart: CartState
+    active_confirmation_id: str | None = None
+    high_value_reconfirm_required: bool = False
 
 
 class PreviewOrderInput(BaseModel):
@@ -347,6 +429,11 @@ class GroupMemberJoin(BaseModel):
     name: str
     diet: DietType = DietType.veg
     allergens: list[str] = Field(default_factory=list)
+
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
 
 
 class GroupOrderView(BaseModel):

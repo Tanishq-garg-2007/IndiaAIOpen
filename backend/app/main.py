@@ -10,14 +10,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, select
 
 from app.agent.routes import router as agent_router
 from app.auth.routes import router as auth_router
 from app.commerce.routes import router as commerce_router
 from app.config import get_settings
 from app.context.routes import router as context_router
-from app.db.models import Restaurant
 from app.db.session import AsyncSessionLocal, init_db
 from app.mcp_server.server import create_mcp_http_app, mcp
 from app.seed import seed_database
@@ -31,9 +29,7 @@ _mcp_app = create_mcp_http_app()
 async def lifespan(_app: FastAPI):
     await init_db()
     async with AsyncSessionLocal() as session:
-        count = await session.scalar(select(func.count()).select_from(Restaurant))
-        if not count:
-            await seed_database(session)
+        await seed_database(session)
     async with mcp.session_manager.run():
         yield
 
@@ -50,6 +46,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["mcp-session-id", "X-TTS-Ms"],
 )
 
 

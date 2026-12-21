@@ -5,17 +5,22 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import logging
 import random
+import re
 import uuid
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Dish, Restaurant
+from app.db.models import CartItem, Dish, Order, Restaurant
 from app.db.session import AsyncSessionLocal, init_db
 from app.schemas.contracts import CITIES
+
+logger = logging.getLogger(__name__)
+_DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 CITY_COORDS: dict[str, tuple[float, float]] = {
     "Bengaluru": (12.9716, 77.5946),
@@ -121,6 +126,41 @@ def _parse_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
+def _first_value(row: dict[str, Any], *keys: str) -> Any:
+    """Return the first present, non-None, non-empty value for alias keys (preserving 0/False)."""
+    for key in keys:
+        if key in row and row[key] is not None and row[key] != "":
+            return row[key]
+    return None
+
+
+def _extract_coords(
+    row: dict[str, Any],
+    lat_default: float,
+    lng_default: float,
+) -> tuple[float, float]:
+    """Read lat/lng from top-level fields or nested location dict/JSON object."""
+    loc = row.get("location")
+    if isinstance(loc, str) and loc.strip().startswith("{"):
+        try:
+            loc = json.loads(loc)
+        except json.JSONDecodeError:
+            loc = None
+    loc_dict = loc if isinstance(loc, dict) else {}
+
+    lat_raw = _first_value(row, "lat", "latitude")
+    if lat_raw is None:
+        lat_raw = _first_value(loc_dict, "lat", "latitude")
+    lng_raw = _first_value(row, "lng", "lon", "longitude")
+    if lng_raw is None:
+        lng_raw = _first_value(loc_dict, "lng", "lon", "longitude")
+
+    return (
+        float(lat_raw) if lat_raw is not None else lat_default,
+        float(lng_raw) if lng_raw is not None else lng_default,
+    )
+
+
 def _parse_list(val: Any) -> list[str]:
     if isinstance(val, list):
         return [str(x).strip().lower() for x in val if str(x).strip()]
@@ -133,7 +173,7 @@ def _parse_list(val: Any) -> list[str]:
                     return [str(x).strip().lower() for x in parsed if str(x).strip()]
             except json.JSONDecodeError:
                 pass
-        return [p.strip().lower() for p in text.split(",") if p.strip()]
+        return [p.strip().lower() for p in re.split(r"[,;]", text) if p.strip()]
     return []
 
 
@@ -173,6 +213,14 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
     dishes_added = 0
     valid_r_ids = set(existing_r_ids)
 
+    _PRICE_BAND_AVG = {1: 200.0, 2: 350.0, 3: 550.0, 4: 800.0}
+    dish_prep_by_rest: dict[str, list[int]] = {}
+    for d in d_rows:
+        rid = str(d.get("restaurant_id") or "")
+        pv = _first_value(d, "prep_time_min", "prep_minutes", "prep_time")
+        if rid and pv is not None:
+            dish_prep_by_rest.setdefault(rid, []).append(int(float(pv)))
+
     for idx, row in enumerate(r_rows):
         city = str(row.get("city") or "Bengaluru")
         lat_default, lng_default = CITY_COORDS.get(city, CITY_COORDS["Bengaluru"])
@@ -180,6 +228,21 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
         valid_r_ids.add(r_id)
         if r_id in existing_r_ids:
             continue
+        prep_raw = _first_value(row, "prep_time_min", "prep_minutes", "prep_time")
+        if prep_raw is None and r_id in dish_prep_by_rest:
+            prep_val = round(sum(dish_prep_by_rest[r_id]) / len(dish_prep_by_rest[r_id]))
+        else:
+            prep_val = int(float(prep_raw if prep_raw is not None else 25))
+        open_raw = _first_value(row, "is_open", "open")
+        price_band_raw = row.get("price_band")
+        avg_price_raw = row.get("avg_price")
+        if avg_price_raw is not None:
+            avg_price = float(avg_price_raw)
+        elif price_band_raw is not None:
+            avg_price = _PRICE_BAND_AVG.get(int(float(price_band_raw)), 350.0)
+        else:
+            avg_price = 350.0
+        lat, lng = _extract_coords(row, lat_default, lng_default)
         session.add(
             Restaurant(
                 id=r_id,
@@ -187,11 +250,11 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
                 city=city,
                 cuisine=str(row.get("cuisine") or "North Indian"),
                 rating=float(row.get("rating") or 4.1),
-                prep_time_min=int(float(row.get("prep_time_min") or 25)),
-                is_open=_parse_bool(row.get("is_open"), True),
-                avg_price=float(row.get("avg_price") or 350.0),
-                lat=float(row.get("lat") or lat_default),
-                lng=float(row.get("lng") or lng_default),
+                prep_time_min=prep_val,
+                is_open=_parse_bool(open_raw, True),
+                avg_price=avg_price,
+                lat=lat,
+                lng=lng,
                 description=str(row.get("description") or ""),
             )
         )
@@ -206,6 +269,22 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
         d_id = str(row.get("id") or uuid.uuid5(_SEED_NAMESPACE, f"ext-d-{idx}-{row.get('name', '')}"))
         if d_id in existing_d_ids:
             continue
+        veg_type = str(row.get("veg_type") or "").strip().lower()
+        if veg_type == "veg":
+            is_veg, contains_egg = True, False
+        elif veg_type == "egg":
+            is_veg, contains_egg = False, True
+        elif veg_type == "nonveg":
+            is_veg, contains_egg = False, False
+        else:
+            is_veg = _parse_bool(_first_value(row, "is_veg", "veg"), True)
+            contains_egg = _parse_bool(_first_value(row, "contains_egg", "egg"), False)
+        jain_raw = _first_value(row, "jain_friendly", "jain")
+        spice_raw = _first_value(row, "spice_level", "spice")
+        spice_num = int(float(spice_raw if spice_raw is not None else 1))
+        spice_level = max(0, min(5, spice_num))
+        prep_raw = _first_value(row, "prep_time_min", "prep_minutes", "prep_time")
+        stock_raw = _first_value(row, "in_stock", "stock")
         session.add(
             Dish(
                 id=d_id,
@@ -213,14 +292,14 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
                 name=str(row.get("name") or f"Dish {idx + 1}"),
                 category=str(row.get("category") or "Mains"),
                 price=float(row.get("price") or 200.0),
-                is_veg=_parse_bool(row.get("is_veg"), True),
-                jain_friendly=_parse_bool(row.get("jain_friendly"), False),
-                contains_egg=_parse_bool(row.get("contains_egg"), False),
-                spice_level=max(0, min(3, int(float(row.get("spice_level") or 1)))),
+                is_veg=is_veg,
+                jain_friendly=_parse_bool(jain_raw, False),
+                contains_egg=contains_egg,
+                spice_level=spice_level,
                 allergens=_parse_list(row.get("allergens")),
-                prep_time_min=int(float(row.get("prep_time_min") or 20)),
+                prep_time_min=int(float(prep_raw if prep_raw is not None else 20)),
                 rating=float(row.get("rating") or 4.0),
-                in_stock=_parse_bool(row.get("in_stock"), True),
+                in_stock=_parse_bool(stock_raw, True),
                 description=str(row.get("description") or ""),
             )
         )
@@ -340,13 +419,51 @@ def _generate_synthetic_catalog() -> tuple[list[Restaurant], list[Dish]]:
     return restaurants, dishes
 
 
-async def seed_database(session: AsyncSession, data_dir: str = "data") -> dict[str, int]:
+def _official_data_has_r001(data_dir: Path) -> bool:
+    r_file = data_dir / "restaurants.json"
+    if not r_file.exists():
+        return False
+    has_dishes = any((data_dir / n).exists() for n in ("dishes.json", "dishes.csv"))
+    if not has_dishes:
+        return False
+    r_rows = _read_records(r_file)
+    return any(str(row.get("id") or "") == "R001" for row in r_rows)
+
+
+async def seed_database(session: AsyncSession, data_dir: str | Path | None = None) -> dict[str, int]:
+    target_dir = Path(data_dir) if data_dir is not None else _DEFAULT_DATA_DIR
     existing_r = int((await session.execute(select(func.count(Restaurant.id)))).scalar_one() or 0)
+    if existing_r > 0:
+        if _official_data_has_r001(target_dir):
+            has_r001 = (
+                await session.execute(select(Restaurant.id).where(Restaurant.id == "R001"))
+            ).scalar_one_or_none() is not None
+            if not has_r001:
+                order_count = int((await session.execute(select(func.count(Order.id)))).scalar_one() or 0)
+                if order_count > 0:
+                    logger.warning(
+                        "Detected stale synthetic restaurants (missing 'R001'), but %d order(s) exist; "
+                        "skipping destructive re-seed.",
+                        order_count,
+                    )
+                    existing_d = int((await session.execute(select(func.count(Dish.id)))).scalar_one() or 0)
+                    return {"restaurants": existing_r, "dishes": existing_d, "skipped": 1}
+                await session.execute(delete(CartItem))
+                await session.execute(delete(Dish))
+                await session.execute(delete(Restaurant))
+                await session.flush()
+                from_files = await _load_from_data_dir(session, target_dir)
+                if from_files is not None:
+                    return from_files
+        elif existing_r >= _TARGET_RESTAURANTS:
+            existing_d = int((await session.execute(select(func.count(Dish.id)))).scalar_one() or 0)
+            return {"restaurants": existing_r, "dishes": existing_d, "skipped": 1}
+
     if existing_r >= _TARGET_RESTAURANTS:
         existing_d = int((await session.execute(select(func.count(Dish.id)))).scalar_one() or 0)
         return {"restaurants": existing_r, "dishes": existing_d, "skipped": 1}
 
-    from_files = await _load_from_data_dir(session, Path(data_dir))
+    from_files = await _load_from_data_dir(session, target_dir)
     if from_files is not None:
         return from_files
 

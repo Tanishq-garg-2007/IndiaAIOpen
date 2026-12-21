@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, AsyncIterator
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -61,19 +64,23 @@ async def chat_stream(
     token = _extract_bearer(request)
 
     async def event_gen() -> AsyncIterator[str]:
-        async for evt in agent.stream_turn(
-            db=db,
-            user=user,
-            message=body.message,
-            history=body.history,
-            conversation_id=body.conversation_id,
-            voice_mode=body.voice_mode,
-            token=token,
-            preferred_provider=body.preferred_provider,
-            confirmation_id=body.confirmation_id,
-            high_value_confirmed=body.high_value_confirmed,
-        ):
-            yield _format_sse(evt["event"], evt["data"])
+        try:
+            async for evt in agent.stream_turn(
+                db=db,
+                user=user,
+                message=body.message,
+                history=body.history,
+                conversation_id=body.conversation_id,
+                voice_mode=body.voice_mode,
+                token=token,
+                preferred_provider=body.preferred_provider,
+                confirmation_id=body.confirmation_id,
+                high_value_confirmed=body.high_value_confirmed,
+            ):
+                yield _format_sse(evt["event"], evt["data"])
+        except Exception as exc:
+            logger.exception("Error during chat stream turn")
+            yield _format_sse("error", {"message": str(exc), "code": "STREAM_ERROR"})
 
     return StreamingResponse(
         event_gen(),

@@ -547,7 +547,7 @@ function BrowseMenuModal({
                         </span>
                       )}
                       {dish.spice_level > 0 && (
-                        <span className="inline-flex items-center text-orange-500" title={`Spice ${dish.spice_level}/3`}>
+                        <span className="inline-flex items-center text-orange-500" title={`Spice ${dish.spice_level}/5`}>
                           {Array.from({ length: dish.spice_level }).map((_, i) => (
                             <Flame key={i} className="h-3 w-3 fill-current" />
                           ))}

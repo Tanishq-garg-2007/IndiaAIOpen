@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.main import app
 from app.db import session as db_session
-from app.db.models import Base, Dish, Order, Restaurant
+from app.db.models import Order, Restaurant
 from app.seed import seed_database
 from app.commerce.service import compute_eta_min, haversine_km
 from app.commerce import simulator

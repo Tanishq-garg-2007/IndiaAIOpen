@@ -15,9 +15,11 @@ from app.commerce.helpers import (
     _calc_bill,
     _compute_group_constraints,
     _dish_matches_filters,
+    _dish_to_compact_match,
     _dish_to_item,
     _effective_dish_allergens,
     _generate_share_code,
+    _is_dish_safe_for_user,
     _order_to_record,
     _restaurant_to_summary,
     _validate_dish_for_user,
@@ -26,8 +28,10 @@ from app.commerce.helpers import (
 )
 from app.commerce.simulator import broadcaster, schedule_order_simulation
 from app.config import get_settings
-from app.db.models import CartItem, Dish, GroupOrder, Order, Restaurant, User
+from app.db.models import CartItem, ConfirmationToken, Dish, GroupOrder, Order, Restaurant, User
 from app.guardrails.confirmation import (
+    _as_utc,
+    _bind_user_cart_hash,
     compute_cart_hash,
     consume_and_verify_confirmation,
     issue_confirmation,
@@ -63,6 +67,7 @@ from app.schemas.contracts import (
     TrackOrderInput,
     TrackOrderOutput,
     ViewCartOutput,
+    normalize_city,
 )
 
 CANCELLABLE_STATUSES = {OrderStatus.PLACED.value, OrderStatus.ACCEPTED.value}
@@ -94,7 +99,8 @@ async def search_restaurants(
     user: User,
     params: SearchRestaurantsInput,
 ) -> SearchRestaurantsOutput:
-    city = (params.city or user.city or "").strip()
+    raw_city = (params.city or user.city or "").strip()
+    city = normalize_city(raw_city) if raw_city and raw_city.lower() != "all" else raw_city
     stmt = select(Restaurant)
     if city and city.lower() != "all":
         stmt = stmt.where(func.lower(Restaurant.city) == city.lower())
@@ -107,16 +113,22 @@ async def search_restaurants(
 
     restaurants = list((await db.execute(stmt)).scalars().all())
 
+    min_spice = getattr(params, "min_spice", None)
+    max_eta_min = getattr(params, "max_eta_min", None)
+    dish_q = (params.dish_query or "").strip()
     has_dish_filter = any(
         [
             params.query,
+            dish_q,
             params.diet is not None,
             params.max_price is not None,
             params.max_spice is not None,
+            min_spice is not None,
             bool(params.exclude_allergens),
         ]
     )
 
+    matched_by_rest: dict[str, list[Dish]] = {}
     if has_dish_filter and restaurants:
         rest_ids = [r.id for r in restaurants]
         dishes_res = await db.execute(select(Dish).where(Dish.restaurant_id.in_(rest_ids)))
@@ -139,25 +151,55 @@ async def search_restaurants(
                 if d.in_stock
                 and _dish_matches_filters(
                     d,
-                    query=None if rest_text_match else params.query,
+                    query=dish_q if dish_q else (None if rest_text_match else params.query),
                     diet=params.diet,
                     max_price=params.max_price,
                     max_spice=params.max_spice,
+                    min_spice=min_spice,
                     exclude_allergens=params.exclude_allergens,
+                )
+                and (
+                    not dish_q
+                    or not query_lower
+                    or rest_text_match
+                    or _dish_matches_filters(d, query=params.query)
                 )
             ]
             if matching_dishes:
                 filtered.append(rest)
+                matched_by_rest[rest.id] = matching_dishes
         restaurants = filtered
 
     summaries = [_restaurant_to_summary(r, user) for r in restaurants]
+    if max_eta_min is not None:
+        summaries = [s for s in summaries if s.eta_min <= int(max_eta_min)]
     summaries.sort(key=lambda r: (not r.is_open, -r.rating, r.eta_min))
+    top_summaries = summaries[: params.limit]
+
+    if params.include_matching_dishes and top_summaries:
+        if not has_dish_filter:
+            top_ids = [r.id for r in top_summaries]
+            dishes_res = await db.execute(
+                select(Dish).where(Dish.restaurant_id.in_(top_ids), Dish.in_stock.is_(True))
+            )
+            for d in dishes_res.scalars().all():
+                matched_by_rest.setdefault(d.restaurant_id, []).append(d)
+        for summary in top_summaries:
+            safe_dishes = [
+                d
+                for d in matched_by_rest.get(summary.id, [])
+                if d.in_stock and _is_dish_safe_for_user(user, d)
+            ]
+            safe_dishes.sort(key=lambda d: (-float(d.rating), float(d.price)))
+            summary.matching_dishes = [_dish_to_compact_match(d) for d in safe_dishes[:3]]
 
     applied_filters: dict[str, Any] = {}
     if city:
         applied_filters["city"] = city
     if params.query:
         applied_filters["query"] = params.query
+    if dish_q:
+        applied_filters["dish_query"] = dish_q
     if params.cuisine:
         applied_filters["cuisine"] = params.cuisine
     if params.diet:
@@ -168,13 +210,17 @@ async def search_restaurants(
         applied_filters["min_rating"] = params.min_rating
     if params.max_spice is not None:
         applied_filters["max_spice"] = params.max_spice
+    if min_spice is not None:
+        applied_filters["min_spice"] = min_spice
+    if max_eta_min is not None:
+        applied_filters["max_eta_min"] = max_eta_min
     if params.exclude_allergens:
         applied_filters["exclude_allergens"] = params.exclude_allergens
     if params.only_open:
         applied_filters["only_open"] = True
 
     return SearchRestaurantsOutput(
-        restaurants=summaries[: params.limit],
+        restaurants=top_summaries,
         total_found=len(summaries),
         applied_filters=applied_filters,
     )
@@ -193,6 +239,7 @@ async def get_menu(
     dishes_res = await db.execute(select(Dish).where(Dish.restaurant_id == restaurant.id))
     all_dishes = list(dishes_res.scalars().all())
 
+    min_spice = getattr(params, "min_spice", None)
     filtered = [
         d
         for d in all_dishes
@@ -202,6 +249,7 @@ async def get_menu(
             diet=params.diet,
             max_price=params.max_price,
             max_spice=params.max_spice,
+            min_spice=min_spice,
             exclude_allergens=params.exclude_allergens,
         )
     ]
@@ -212,17 +260,7 @@ async def get_menu(
         notes.append("Restaurant is currently closed and cannot accept orders.")
 
     selected = filtered[: params.limit]
-    profile_conflicts = sum(
-        1
-        for d in selected
-        if check_diet_conflict(user.diet, d.is_veg, d.jain_friendly, d.contains_egg)
-        or check_allergen_conflict(
-            user.allergens or [],
-            _effective_dish_allergens(d),
-            d.name,
-            d.description or "",
-        )
-    )
+    profile_conflicts = sum(1 for d in selected if not _is_dish_safe_for_user(user, d))
     if profile_conflicts:
         notes.append(
             f"{profile_conflicts} shown dish(es) conflict with your diet/allergen profile and cannot be added to cart."
@@ -253,14 +291,14 @@ async def _build_cart_state(db: AsyncSession, user: User) -> CartState:
     if not rows:
         return CartState(
             user_id=user.id,
-            union_allergens=sorted(normalize_allergens(user.allergens or [])),
+            union_allergens=[],
         )
 
     lines: list[CartLine] = []
     subtotal = 0.0
     max_prep = 0
     restaurant = rows[0][2]
-    all_allergens = normalize_allergens(user.allergens or [])
+    all_allergens: set[str] = set()
 
     for cart_item, dish, rest in rows:
         unit_price = round(float(dish.price), 2)
@@ -315,7 +353,34 @@ async def _build_cart_state(db: AsyncSession, user: User) -> CartState:
 
 
 async def view_cart(db: AsyncSession, user: User) -> ViewCartOutput:
-    return ViewCartOutput(cart=await _build_cart_state(db, user))
+    cart = await _build_cart_state(db, user)
+    active_confirmation_id: str | None = None
+    high_value_reconfirm_required = False
+    if cart.items and cart.cart_hash:
+        bound_hash = _bind_user_cart_hash(user.id, cart.cart_hash)
+        now = datetime.now(timezone.utc)
+        tok_res = await db.execute(
+            select(ConfirmationToken)
+            .where(
+                ConfirmationToken.user_id == user.id,
+                ConfirmationToken.cart_hash == bound_hash,
+                ConfirmationToken.used.is_(False),
+            )
+            .order_by(ConfirmationToken.created_at.desc())
+        )
+        for token in tok_res.scalars().all():
+            if _as_utc(token.expires_at) > now:
+                active_confirmation_id = token.id
+                threshold = float(get_settings().high_value_threshold_inr)
+                high_value_reconfirm_required = (
+                    bool(token.high_value_required) or round(float(token.total), 2) > threshold
+                )
+                break
+    return ViewCartOutput(
+        cart=cart,
+        active_confirmation_id=active_confirmation_id,
+        high_value_reconfirm_required=high_value_reconfirm_required,
+    )
 
 
 async def add_to_cart(
@@ -480,12 +545,14 @@ async def preview_order(
             f"High-value order (₹{cart.total:.2f} > ₹{threshold:.2f}). Explicit re-confirmation is required."
         )
 
+    delivery_address = req.address.strip() if req.address and req.address.strip() else None
     token = await issue_confirmation(
         db=db,
         user_id=user.id,
         cart_hash=cart.cart_hash,
         total=cart.total,
         high_value_required=high_value_required,
+        delivery_address=delivery_address,
     )
     expires_at = token.expires_at
     if expires_at.tzinfo is None:
@@ -517,44 +584,62 @@ async def place_order(
     if err is not None:
         return PlaceOrderOutput(ok=False, error=err)
 
-    token_err = await consume_and_verify_confirmation(
-        db=db,
-        user_id=user.id,
-        confirmation_id=params.confirmation_id,
-        cart_hash=cart.cart_hash,
-        high_value_confirmed=params.high_value_confirmed,
-    )
-    if token_err is not None:
-        return PlaceOrderOutput(ok=False, error=token_err)
+    try:
+        token_err = await consume_and_verify_confirmation(
+            db=db,
+            user_id=user.id,
+            confirmation_id=params.confirmation_id,
+            cart_hash=cart.cart_hash,
+            high_value_confirmed=params.high_value_confirmed,
+            auto_commit=False,
+        )
+        if token_err is not None:
+            return PlaceOrderOutput(ok=False, error=token_err)
 
-    now = datetime.now(timezone.utc)
-    history = [
-        {
-            "status": OrderStatus.PLACED.value,
-            "timestamp": now.isoformat(),
-            "note": "Order placed.",
-        }
-    ]
-    order = Order(
-        id=str(uuid.uuid4()),
-        user_id=user.id,
-        restaurant_id=cart.restaurant_id,
-        restaurant_name=cart.restaurant_name or "",
-        status=OrderStatus.PLACED.value,
-        items=[line.model_dump(mode="json") for line in cart.items],
-        subtotal=cart.subtotal,
-        delivery_fee=cart.delivery_fee,
-        taxes=cart.taxes,
-        total=cart.total,
-        eta_min=cart.eta_min,
-        delivery_address=user.address or user.city,
-        status_history=history,
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(order)
-    await db.execute(delete(CartItem).where(CartItem.user_id == user.id))
-    await db.commit()
+        addr_res = await db.execute(
+            select(ConfirmationToken.delivery_address).where(
+                ConfirmationToken.id == params.confirmation_id.strip(),
+                ConfirmationToken.user_id == user.id,
+            )
+        )
+        token_address = addr_res.scalar_one_or_none()
+        delivery_address = (
+            token_address.strip()
+            if isinstance(token_address, str) and token_address.strip()
+            else (user.address or user.city)
+        )
+
+        now = datetime.now(timezone.utc)
+        history = [
+            {
+                "status": OrderStatus.PLACED.value,
+                "timestamp": now.isoformat(),
+                "note": "Order placed.",
+            }
+        ]
+        order = Order(
+            id=str(uuid.uuid4()),
+            user_id=user.id,
+            restaurant_id=cart.restaurant_id,
+            restaurant_name=cart.restaurant_name or "",
+            status=OrderStatus.PLACED.value,
+            items=[line.model_dump(mode="json") for line in cart.items],
+            subtotal=cart.subtotal,
+            delivery_fee=cart.delivery_fee,
+            taxes=cart.taxes,
+            total=cart.total,
+            eta_min=cart.eta_min,
+            delivery_address=delivery_address,
+            status_history=history,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(order)
+        await db.execute(delete(CartItem).where(CartItem.user_id == user.id))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     await db.refresh(order)
 
     broadcaster.publish(
@@ -768,6 +853,8 @@ async def join_group_order(
     group = res.scalar_one_or_none()
     if group is None:
         return None
+    if group.status != "OPEN":
+        raise ValueError("This group order is no longer open for new members.")
 
     members = list(group.members or [])
     members.append(
@@ -836,7 +923,15 @@ async def add_group_item(
 
     union_allergens, group_diet = _compute_group_constraints(list(group.members or []))
 
-    diet_err = check_diet_conflict(group_diet, dish.is_veg, dish.jain_friendly, dish.contains_egg)
+    cleaned_desc, _ = sanitize_text(dish.description)
+    diet_err = check_diet_conflict(
+        group_diet,
+        dish.is_veg,
+        dish.jain_friendly,
+        dish.contains_egg,
+        dish_name=dish.name,
+        dish_desc=cleaned_desc,
+    )
     if diet_err is not None:
         diet_err.message = f"Group {diet_err.message}"
         return await _group_to_view(db, group), diet_err
@@ -845,7 +940,7 @@ async def add_group_item(
         union_allergens,
         _effective_dish_allergens(dish),
         dish.name,
-        dish.description or "",
+        cleaned_desc,
     )
     if allergen_err is not None:
         allergen_err.message = f"Group {allergen_err.message}"
@@ -933,32 +1028,80 @@ async def import_group_to_host_cart(
                     message=f"Dish '{item.get('dish_name', item['dish_id'])}' is no longer available.",
                 ),
             )
-        diet_err = check_diet_conflict(group_diet, dish.is_veg, dish.jain_friendly, dish.contains_egg)
+        cleaned_desc, _ = sanitize_text(dish.description)
+        diet_err = check_diet_conflict(
+            group_diet,
+            dish.is_veg,
+            dish.jain_friendly,
+            dish.contains_egg,
+            dish_name=dish.name,
+            dish_desc=cleaned_desc,
+        )
         if diet_err is not None:
             return AddToCartOutput(ok=False, error=diet_err)
         allergen_err = check_allergen_conflict(
             union_allergens,
             _effective_dish_allergens(dish),
             dish.name,
-            dish.description or "",
+            cleaned_desc,
         )
         if allergen_err is not None:
             return AddToCartOutput(ok=False, error=allergen_err)
 
+    existing_res = await db.execute(select(CartItem).where(CartItem.user_id == host.id))
+    existing_items = list(existing_res.scalars().all())
     if replace_existing:
         await db.execute(delete(CartItem).where(CartItem.user_id == host.id))
-
-    for item in group_items:
-        db.add(
-            CartItem(
-                id=str(uuid.uuid4()),
-                user_id=host.id,
-                restaurant_id=group.restaurant_id,
-                dish_id=item["dish_id"],
-                quantity=int(item.get("quantity", 1)),
-                added_by=item.get("added_by", "guest"),
+        existing_items = []
+    else:
+        other_rest_ids = {
+            item.restaurant_id for item in existing_items if item.restaurant_id != group.restaurant_id
+        }
+        if other_rest_ids:
+            return AddToCartOutput(
+                ok=False,
+                error=GuardrailError(
+                    code="CART_MISMATCH",
+                    message=(
+                        "Your cart already contains items from another restaurant. "
+                        "Pass replace_existing=True to clear it and switch restaurants."
+                    ),
+                    details={
+                        "existing_restaurant_id": next(iter(other_rest_ids)),
+                        "new_restaurant_id": group.restaurant_id,
+                    },
+                ),
             )
-        )
+
+    aggregated: dict[str, dict[str, Any]] = {}
+    for item in group_items:
+        did = item["dish_id"]
+        qty = max(1, int(item.get("quantity", 1)))
+        if did in aggregated:
+            aggregated[did]["quantity"] = min(20, aggregated[did]["quantity"] + qty)
+        else:
+            aggregated[did] = {
+                "quantity": min(20, qty),
+                "added_by": item.get("added_by", "guest"),
+            }
+
+    existing_by_dish = {item.dish_id: item for item in existing_items}
+    for did, entry in aggregated.items():
+        if did in existing_by_dish:
+            existing_by_dish[did].quantity = min(
+                20, int(existing_by_dish[did].quantity) + entry["quantity"]
+            )
+        else:
+            db.add(
+                CartItem(
+                    id=str(uuid.uuid4()),
+                    user_id=host.id,
+                    restaurant_id=group.restaurant_id,
+                    dish_id=did,
+                    quantity=entry["quantity"],
+                    added_by=entry["added_by"],
+                )
+            )
 
     group.status = "CHECKED_OUT"
     await db.commit()

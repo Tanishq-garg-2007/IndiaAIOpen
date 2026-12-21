@@ -10,7 +10,6 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.main import app
-from app.db.models import Base
 from app.db import session as db_session
 from app.seed import seed_database
 

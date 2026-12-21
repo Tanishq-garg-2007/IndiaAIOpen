@@ -15,6 +15,7 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "groundnuts",
         "mungfali",
         "moongfali",
+        "moongphali",
         "shengdana",
         "singdana",
     ],
@@ -32,6 +33,8 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "yogurt",
         "yoghurt",
         "cheese",
+        "mozzarella",
+        "cheddar",
         "malai",
         "chenna",
         "chhena",
@@ -45,6 +48,7 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "raita",
         "lassi",
         "kulfi",
+        "makhani",
         "butter chicken",
     ],
     "nuts": [
@@ -52,6 +56,8 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "nut",
         "tree nut",
         "tree nuts",
+        "tree_nut",
+        "tree_nuts",
         "cashew",
         "cashews",
         "kaju",
@@ -117,7 +123,8 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "clam",
         "clams",
     ],
-    "egg": ["egg", "eggs", "anda", "ande", "omelette", "omelet", "bhurji", "mayo", "mayonnaise"],
+    "fish": ["fish", "salmon", "surmai", "pomfret", "rohu", "tuna", "machli", "macchi"],
+    "egg": ["egg", "eggs", "anda", "ande", "omelette", "omelet", "egg bhurji", "anda bhurji", "mayo", "mayonnaise"],
     "sesame": ["sesame", "til", "tahini", "gingelly"],
     "mustard": ["mustard", "rai", "sarso", "sarson"],
 }
@@ -170,16 +177,73 @@ def normalize_allergens(allergens: Iterable[str] | None) -> set[str]:
     return normalized
 
 
+_ALLERGEN_NEGATION_PATTERNS: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {}
+for _canonical, _terms in ALLERGEN_SYNONYMS.items():
+    _all_terms = sorted(set(_terms + [_canonical]), key=len, reverse=True)
+    _term_alt = "(?:" + "|".join(re.escape(t) for t in _all_terms) + ")"
+    _prefix_re = re.compile(
+        rf"(?<!\bnot\s)(?<!\bnon[- ])\b(?:no|without|free\s+of)\s*[- ]?{_term_alt}"
+        rf"(?:(?:\s*(?:/|&|\bor\b|\bnor\b|\band\b)\s*(?:(?:no|without)\s*[- ]?)?|\s*,\s*(?:(?:or|nor|and)\s+|(?:no|without)\s*[- ]?)?){_term_alt})*\b",
+        re.IGNORECASE,
+    )
+    _suffix_re = re.compile(
+        rf"(?<!\bnot\s)\b{_term_alt}"
+        rf"(?:\s*(?:/|&|\bor\b|\band\b|,)\s*{_term_alt})*\s*[- ]+free\b",
+        re.IGNORECASE,
+    )
+    _ALLERGEN_NEGATION_PATTERNS[_canonical] = (_prefix_re, _suffix_re)
+
+_CANONICAL_EXEMPT_TERMS: dict[str, frozenset[str]] = {
+    "gluten": frozenset({
+        "roti", "paratha", "chapati", "naan", "kulcha", "bhatura",
+        "bread", "pasta", "noodles", "semolina",
+    }),
+    "dairy": frozenset({"milk", "cheese", "butter", "cream", "yogurt", "yoghurt"}),
+    "egg": frozenset({"mayo", "mayonnaise"}),
+}
+
+_CANONICAL_EXPLICIT_NEG_RE: dict[str, re.Pattern[str]] = {
+    canonical: re.compile(
+        rf"(?<!\bnot\s)(?:\b(?:no|without|free\s+of)\s*[- ]?{re.escape(canonical)}\b|\b{re.escape(canonical)}\s*[- ]+free\b)",
+        re.IGNORECASE,
+    )
+    for canonical in ALLERGEN_SYNONYMS
+}
+
+
+def _strip_allergen_negations(text: str, allergen: str) -> str:
+    pair = _ALLERGEN_NEGATION_PATTERNS.get(allergen)
+    if pair is not None:
+        prefix_re, suffix_re = pair
+    else:
+        esc = re.escape(allergen)
+        prefix_re = re.compile(
+            rf"(?<!\bnot\s)(?<!\bnon[- ])\b(?:no|without|free\s+of)\s*[- ]?{esc}\b",
+            re.IGNORECASE,
+        )
+        suffix_re = re.compile(rf"(?<!\bnot\s)\b{esc}\s*[- ]+free\b", re.IGNORECASE)
+    scrubbed = prefix_re.sub(" ", text)
+    return suffix_re.sub(" ", scrubbed)
+
+
 _JAIN_TERM_ALT = r"(?:spring\s+onions?|onions?|pya?az|garlic|lehsun|lahsun|shallots?)"
 _JAIN_FORBIDDEN_RE = re.compile(rf"\b{_JAIN_TERM_ALT}\b", re.IGNORECASE)
+_JAIN_LIST_FOLLOW_GUARD = (
+    r"(?!\s+(?:gravy|paste|sauce|tadka|masala|chutney|butter|bread|naan|roti|paratha|curry|base|powder|oil|rings?|fry|fried|roasted|sauteed|sautéed)\b)"
+)
 _JAIN_NEGATION_PREFIX_RE = re.compile(
-    rf"\b(?:no|without|free\s+of)\s*[- ]?{_JAIN_TERM_ALT}"
-    rf"(?:(?:\s*(?:/|&|\bor\b|\bnor\b|\band\b)\s*|\s*,?\s*no\s*[- ]?){_JAIN_TERM_ALT})*",
+    rf"(?<!\bnot\s)\b(?:no|without|free\s+of)\s*[- ]?{_JAIN_TERM_ALT}"
+    rf"(?:"
+    rf"\s*(?:/|&|\bor\b|\bnor\b|\band\b)\s*(?:no|without)\s*[- ]?{_JAIN_TERM_ALT}"
+    rf"|\s*,\s*(?:no|without)\s*[- ]?{_JAIN_TERM_ALT}"
+    rf"|\s*(?:/|&|\bor\b|\bnor\b|\band\b)\s*{_JAIN_TERM_ALT}{_JAIN_LIST_FOLLOW_GUARD}"
+    rf"|\s*,\s*(?:(?:or|nor|and)\s+)?{_JAIN_TERM_ALT}{_JAIN_LIST_FOLLOW_GUARD}"
+    rf")*",
     re.IGNORECASE,
 )
 _JAIN_NEGATION_SUFFIX_RE = re.compile(
-    rf"\b{_JAIN_TERM_ALT}"
-    rf"(?:\s*(?:/|&|\bor\b|\band\b)\s*{_JAIN_TERM_ALT})*\s*[- ]?free\b",
+    rf"(?<!\bnot\s)\b{_JAIN_TERM_ALT}"
+    rf"(?:\s*(?:/|&|\bor\b|\band\b|,)\s*{_JAIN_TERM_ALT})*\s*[- ]?free\b",
     re.IGNORECASE,
 )
 
@@ -235,17 +299,23 @@ def check_allergen_conflict(
     ingredients_text = _flatten_text(ingredients)
     haystack = f"{dish_name} {dish_desc} {ingredients_text}".strip()
     if haystack:
-        lower_haystack = haystack.lower()
         matched_allergens: list[str] = []
         matched_terms: list[str] = []
         for allergen in sorted(user_norm):
+            scrubbed = _strip_allergen_negations(haystack, allergen)
             pattern = _ALLERGEN_REGEXES.get(allergen)
             if pattern is not None:
-                m = pattern.search(haystack)
-                if m:
+                exempt_terms = _CANONICAL_EXEMPT_TERMS.get(allergen, frozenset())
+                explicit_neg_re = _CANONICAL_EXPLICIT_NEG_RE.get(allergen)
+                has_explicit_neg = bool(explicit_neg_re and explicit_neg_re.search(haystack))
+                for m in pattern.finditer(scrubbed):
+                    term = m.group(0).lower()
+                    if has_explicit_neg and term in exempt_terms:
+                        continue
                     matched_allergens.append(allergen)
-                    matched_terms.append(m.group(0).lower())
-            elif re.search(rf"\b{re.escape(allergen)}\b", lower_haystack):
+                    matched_terms.append(term)
+                    break
+            elif re.search(rf"\b{re.escape(allergen)}\b", scrubbed.lower()):
                 matched_allergens.append(allergen)
                 matched_terms.append(allergen)
 

@@ -15,7 +15,7 @@ from app.auth.security import get_current_user, get_user_from_token
 from app.commerce import service
 from app.commerce.simulator import TERMINAL_STATUSES, broadcaster
 from app.db.models import User
-from app.db.session import get_db
+from app.db.session import AsyncSessionLocal, get_db
 from app.schemas.contracts import (
     AddToCartInput,
     AddToCartOutput,
@@ -104,12 +104,15 @@ async def _get_sse_user(
 @router.get("/restaurants", response_model=SearchRestaurantsOutput)
 async def list_restaurants(
     query: str | None = None,
+    dish_query: str | None = None,
     city: str | None = None,
     cuisine: str | None = None,
     diet: DietType | None = None,
     max_price: float | None = Query(default=None, gt=0),
     min_rating: float | None = Query(default=None, ge=0, le=5),
-    max_spice: int | None = Query(default=None, ge=0, le=3),
+    min_spice: int | None = Query(default=None, ge=0, le=5),
+    max_spice: int | None = Query(default=None, ge=0, le=5),
+    max_eta_min: int | None = Query(default=None, gt=0),
     exclude_allergens: list[str] | None = Query(default=None),
     only_open: bool = False,
     limit: int = Query(default=8, ge=1, le=20),
@@ -118,12 +121,15 @@ async def list_restaurants(
 ) -> SearchRestaurantsOutput:
     params = SearchRestaurantsInput(
         query=query,
+        dish_query=dish_query,
         city=city,
         cuisine=cuisine,
         diet=diet,
         max_price=max_price,
         min_rating=min_rating,
+        min_spice=min_spice,
         max_spice=max_spice,
+        max_eta_min=max_eta_min,
         exclude_allergens=_parse_allergens(exclude_allergens),
         only_open=only_open,
         limit=limit,
@@ -137,7 +143,8 @@ async def restaurant_menu(
     query: str | None = None,
     diet: DietType | None = None,
     max_price: float | None = Query(default=None, gt=0),
-    max_spice: int | None = Query(default=None, ge=0, le=3),
+    min_spice: int | None = Query(default=None, ge=0, le=5),
+    max_spice: int | None = Query(default=None, ge=0, le=5),
     exclude_allergens: list[str] | None = Query(default=None),
     limit: int = Query(default=15, ge=1, le=50),
     user: User = Depends(get_current_user),
@@ -148,6 +155,7 @@ async def restaurant_menu(
         query=query,
         diet=diet,
         max_price=max_price,
+        min_spice=min_spice,
         max_spice=max_spice,
         exclude_allergens=_parse_allergens(exclude_allergens),
         limit=limit,
@@ -284,11 +292,12 @@ async def stream_order_status(
         detail = tracked.error.message if tracked.error else "Order not found."
         raise HTTPException(status_code=code, detail=detail)
 
-    initial = tracked.order
-
     async def event_generator():
         queue = broadcaster.subscribe(user.id)
         try:
+            async with AsyncSessionLocal() as stream_db:
+                fresh = await service.track_order(stream_db, user, TrackOrderInput(order_id=order_id))
+            initial = fresh.order if (fresh.ok and fresh.order is not None) else tracked.order
             yield _format_sse(
                 "order_status",
                 {
@@ -392,7 +401,10 @@ async def join_group(
     body: GroupMemberJoin,
     db: AsyncSession = Depends(get_db),
 ) -> GroupOrderView:
-    view = await service.join_group_order(db, code, body)
+    try:
+        view = await service.join_group_order(db, code, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if view is None:
         raise HTTPException(status_code=404, detail=f"Group order '{code}' not found.")
     return view
