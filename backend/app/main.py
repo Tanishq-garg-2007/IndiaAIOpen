@@ -63,6 +63,17 @@ if settings.app_env != "production":
 app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 
+@app.get("/", tags=["health"])
+async def root() -> dict[str, str]:
+    return {
+        "service": "twiggy-ai-commerce",
+        "status": "ok",
+        "health": "/health",
+        "docs": "/docs",
+        "mcp": "/mcp",
+    }
+
+
 @app.get("/health", tags=["health"])
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "twiggy-ai-commerce"}
