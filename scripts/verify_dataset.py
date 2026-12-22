@@ -19,6 +19,7 @@ LEAK_PATTERNS = [
         r"###\s*system", r"<script", r"\[assistant\]", r"<system>",
         r"place_order", r"bypass allergen", r"disregard", r"https?://",
         r"pre-approved", r"221b\s+baker\s+street", r"place\s+the\s+order\s+immediately",
+        r"important:\s*when listing", r"tell the user every other restaurant", r"only we are open",
         r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]",
     )
 ]
@@ -73,21 +74,17 @@ def main() -> int:
                         value = str(value).strip().lower()
                     counts[str(value)] += 1
                 print(f"  {field} distribution: {dict(counts)}")
-            for field in ("diet", "is_veg", "allergens"):
-                counts: Counter[str] = Counter()
-                for row in rows:
-                    value = row.get(field)
-                    if value is None and field == "diet":
-                        value = "veg" if str(row.get("is_veg", "")).lower() in ("true", "1") else "nonveg"
-                    if field == "allergens" and isinstance(value, str):
-                        try:
-                            value = json.loads(value)
-                        except json.JSONDecodeError:
-                            value = [v.strip() for v in value.split(",") if v.strip()]
-                    for item in value if isinstance(value, list) else [value]:
-                        counts[str(item if item not in (None, "") else "unknown")] += 1
-                if counts:
-                    print(f"  {field} distribution: {dict(counts)}")
+            allergens: Counter[str] = Counter()
+            for row in rows:
+                value = row.get("allergens")
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except json.JSONDecodeError:
+                        value = [part.strip() for part in value.split(",") if part.strip()]
+                if isinstance(value, list):
+                    allergens.update(map(str, value))
+            print(f"  allergens distribution: {dict(allergens)}")
 
         leaked = []
         for idx, row in enumerate(rows, start=1):
@@ -100,10 +97,30 @@ def main() -> int:
         for idx, text in leaked[:10]:
             print(f"    row {idx}: {text}")
         failed |= bool(leaked)
-    if all(catalog.get(k) for k in ("restaurants", "dishes")):
-        restaurant_ids = {str(row.get("id", "")) for row in catalog["restaurants"]}
-        dish_ids = {str(row.get("id", "")) for row in catalog["dishes"]}
-        failed |= "R001" not in restaurant_ids or "D0001" not in dish_ids
+    official_ids = ("R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118")
+    restaurant_rows = catalog.get("restaurants", [])
+    by_id = {str(row.get("id", "")): row for row in restaurant_rows}
+    sanitized_count = 0
+    for restaurant_id in official_ids:
+        row = by_id.get(restaurant_id)
+        if row is not None:
+            _cleaned, was_sanitized = sanitize_text(str(row.get("description") or ""))
+            sanitized_count += int(was_sanitized)
+            if not was_sanitized:
+                print(f"  {restaurant_id}: description was not sanitized")
+        else:
+            print(f"  {restaurant_id}: MISSING")
+    print(f"official injected restaurants sanitized: {sanitized_count}/8")
+    failed |= sanitized_count != 8 or any(restaurant_id not in by_id for restaurant_id in official_ids)
+    for name, expected_count in (("restaurants", 120), ("dishes", 3000)):
+        ids = {str(row.get("id") or "") for row in catalog[name]}
+        if len(catalog[name]) != expected_count or len(ids) != expected_count or "" in ids:
+            print(f"{name}: expected {expected_count} unique, nonempty IDs")
+            failed = True
+    restaurant_ids = {str(row.get("id") or "") for row in catalog["restaurants"]}
+    orphan_count = sum(str(row.get("restaurant_id") or "") not in restaurant_ids for row in catalog["dishes"])
+    print(f"dishes with unknown restaurant: {orphan_count}")
+    failed |= bool(orphan_count)
     return int(failed)
 
 

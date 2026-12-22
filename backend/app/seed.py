@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import CartItem, Dish, Order, Restaurant
+from app.db.models import CartItem, Dish, GroupOrder, Order, Restaurant
 from app.db.session import AsyncSessionLocal, init_db
 from app.schemas.contracts import CITIES
 
@@ -209,6 +209,11 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
 
     existing_r_ids = set((await session.execute(select(Restaurant.id))).scalars().all())
     existing_d_ids = set((await session.execute(select(Dish.id))).scalars().all())
+    cuisine_by_rest: dict[str, str] = {
+        rid: cuisine
+        for rid, cuisine in (await session.execute(select(Restaurant.id, Restaurant.cuisine))).all()
+        if cuisine
+    }
     restaurants_added = 0
     dishes_added = 0
     valid_r_ids = set(existing_r_ids)
@@ -225,6 +230,8 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
         city = str(row.get("city") or "Bengaluru")
         lat_default, lng_default = CITY_COORDS.get(city, CITY_COORDS["Bengaluru"])
         r_id = str(row.get("id") or uuid.uuid5(_SEED_NAMESPACE, f"ext-r-{idx}-{row.get('name', '')}"))
+        cuisine_val = str(row.get("cuisine") or "North Indian")
+        cuisine_by_rest[r_id] = cuisine_val
         valid_r_ids.add(r_id)
         if r_id in existing_r_ids:
             continue
@@ -290,7 +297,7 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
                 id=d_id,
                 restaurant_id=restaurant_id,
                 name=str(row.get("name") or f"Dish {idx + 1}"),
-                category=str(row.get("category") or "Mains"),
+                category=str(row.get("category") or "").strip() or cuisine_by_rest.get(restaurant_id) or "Mains",
                 price=float(row.get("price") or 200.0),
                 is_veg=is_veg,
                 jain_friendly=_parse_bool(jain_raw, False),
@@ -439,16 +446,17 @@ async def seed_database(session: AsyncSession, data_dir: str | Path | None = Non
                 await session.execute(select(Restaurant.id).where(Restaurant.id == "R001"))
             ).scalar_one_or_none() is not None
             if not has_r001:
-                order_count = int((await session.execute(select(func.count(Order.id)))).scalar_one() or 0)
-                if order_count > 0:
+                references = sum([
+                    int(await session.scalar(select(func.count(model.id))) or 0)
+                    for model in (Order, CartItem, GroupOrder)
+                ])
+                if references:
                     logger.warning(
-                        "Detected stale synthetic restaurants (missing 'R001'), but %d order(s) exist; "
-                        "skipping destructive re-seed.",
-                        order_count,
+                        "Keeping the existing catalog because %d cart, order, or group records reference it.",
+                        references,
                     )
                     existing_d = int((await session.execute(select(func.count(Dish.id)))).scalar_one() or 0)
                     return {"restaurants": existing_r, "dishes": existing_d, "skipped": 1}
-                await session.execute(delete(CartItem))
                 await session.execute(delete(Dish))
                 await session.execute(delete(Restaurant))
                 await session.flush()

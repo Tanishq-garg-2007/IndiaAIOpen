@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,8 +26,35 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
 
+_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+_ALLOWED_AUDIO_EXTS = frozenset({".webm", ".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".mp4"})
+
+
+def _validate_audio_filename(filename: str) -> str:
+    name = (filename or "audio.webm").strip()
+    lower = name.lower()
+    if "." in lower:
+        ext = lower[lower.rfind("."):]
+        if ext not in _ALLOWED_AUDIO_EXTS:
+            raise HTTPException(status_code=415, detail=f"Unsupported audio format '{ext}'.")
+    return name
+
+
+async def _read_validated_audio(file: UploadFile) -> bytes:
+    content_type = (file.content_type or "").lower()
+    if content_type and not content_type.startswith(("audio/", "video/webm", "application/octet-stream")):
+        raise HTTPException(status_code=415, detail=f"Unsupported audio MIME type '{content_type}'.")
+    _validate_audio_filename(file.filename or "audio.webm")
+    audio_bytes = await file.read(_MAX_AUDIO_BYTES + 1)
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+    if len(audio_bytes) > _MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio upload exceeds 10 MB limit.")
+    return audio_bytes
+
+
 class TTSRequest(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=2000)
     language_code: str = "hi-IN"
     speaker: str | None = None
 
@@ -95,9 +122,7 @@ async def speech_to_text(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    audio_bytes = await file.read()
-    if not audio_bytes:
-        raise HTTPException(status_code=400, detail="Empty audio upload")
+    audio_bytes = await _read_validated_audio(file)
     keyterms = await _get_city_keyterms(db, user.city)
     service = SarvamSTSService()
     try:
@@ -154,9 +179,7 @@ async def voice_turn(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     turn_t0 = time.perf_counter()
-    audio_bytes = await file.read()
-    if not audio_bytes:
-        raise HTTPException(status_code=400, detail="Empty audio upload")
+    audio_bytes = await _read_validated_audio(file)
 
     parsed_history: list[dict[str, Any]] = []
     if history:
@@ -296,8 +319,11 @@ async def voice_turn(
         "total_turn_ms": total_turn_ms,
         "keyterms_count": len(keyterms),
         "conversation_id": genie_result.get("conversation_id"),
+        "turn_number": genie_result.get("turn_number"),
+        "turn_limit": genie_result.get("turn_limit"),
         "tool_trace": genie_result.get("tool_trace", []),
         "preview": genie_result.get("preview"),
+        "reconfirmation_id": genie_result.get("reconfirmation_id"),
         "order": genie_result.get("order"),
         "telemetry": telem,
     }

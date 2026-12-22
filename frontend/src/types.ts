@@ -77,6 +77,7 @@ export interface GuardrailError {
     | 'DIET_BLOCK'
     | 'CLOSED_RESTAURANT'
     | 'BUDGET_WARNING'
+    | 'ETA_LIMIT_EXCEEDED'
     | 'HIGH_VALUE_RECONFIRM_REQUIRED'
     | 'INVALID_CONFIRMATION'
     | 'EXPIRED_CONFIRMATION'
@@ -219,6 +220,7 @@ export interface PreviewOrderOutput {
   ok: boolean;
   confirmation_id: string | null;
   expires_at: string | null;
+  delivery_address?: string | null;
   cart: CartState | null;
   high_value_reconfirm_required: boolean;
   warnings: string[];
@@ -297,6 +299,7 @@ export interface VoiceLatencies {
 }
 
 export interface VoiceTurnResponse {
+  reconfirmation_id?: string | null;
   transcript: string;
   reply: string;
   audio_base64: string | null;
@@ -309,6 +312,8 @@ export interface VoiceTurnResponse {
   total_turn_ms: number;
   keyterms_count: number;
   conversation_id: string | null;
+  turn_number?: number | null;
+  turn_limit?: number | null;
   tool_trace: ToolTraceEntry[];
   preview: PreviewOrderOutput | null;
   order: OrderRecord | null;

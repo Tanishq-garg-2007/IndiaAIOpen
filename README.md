@@ -2,7 +2,7 @@
 
 Production-oriented food-ordering AI backend combining an authenticated **Streamable HTTP MCP server** (`/mcp`), a deterministic **code-level guardrail layer**, the **Genie ReAct agent** (Groq -> Gemini/Gemma -> OpenRouter failover), **Sarvam AI Hinglish speech-to-speech**, and **group/contextual ordering**.
 
-> **Honest status note:** All **86/86** offline unit/contract/guardrail/auth/commerce/pre-deploy tests pass (`0` failures, `0` warnings) and `frontend` builds cleanly (`tsc --noEmit` + `vite build`, exit `0`). Live LLM benchmark metrics below are unedited results from `evals/results.json` evaluated against the official `twiggy_genie_v1` `data/intents.json`.
+The offline suite passes 130 tests. A local Streamable HTTP smoke test used the official Python MCP SDK to discover all eight typed tools, verify the confirmation gate, and track a test order through delivery.
 
 ## Live Deployments & Deployment Configs
 
@@ -41,10 +41,14 @@ Fill in the keys you plan to use:
 | Variable | Required | Default / Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | No | `sqlite+aiosqlite:///./twiggy.db` (also supports `postgresql+asyncpg://...`) |
+| `APP_ENV` | Public deployment | Set to `production`. Render sets this and checks the signing secret at startup. |
 | `JWT_SECRET` | Prod | HS256 signing secret (use >=32 random bytes in production) |
 | `JWT_EXPIRE_MINUTES` | No | `1440` |
+| `ENABLE_EVAL_TOKENS` | Public judges' instance | Set to `true` on an isolated instance with its own database. Issuance defaults to disabled in production and enabled locally. |
+| `EVAL_TOKEN_EXPIRE_MINUTES` | No | `60`, capped by `JWT_EXPIRE_MINUTES`. |
+| `VITE_API_BASE_URL` | Hosted frontend | Set at build time to the hosted backend's HTTPS origin. Add the frontend origin to backend `CORS_ORIGINS`. |
 | `GROQ_API_KEY` | Live chat | Primary Tier 1 LLM (`qwen/qwen3.8-27b`) |
-| `GEMINI_API_KEY` | Fallback | Tier 2 (`gemma-4-31b-it`) & Tier 3 (`gemma-4-26b-a4b-it`) |
+| `GEMINI_API_KEY` | Fallback | Google routes try `gemini-3-flash-preview` → `gemini-3.1-flash-lite` → `gemma-4-31b-it` |
 | `OPENROUTER_API_KEY` | Optional | Emergency Tier 3 (`google/gemma-4-31b-it:free`) |
 | `SARVAM_API_KEY` | Voice STS | `saaras:v4` codemix STT & `bulbul:v4-flash` TTS (`ishita_enhi_customer`) |
 | `APP_BASE_URL` | No | `http://localhost:8000` (used when `MCP_IN_PROCESS=false`) |
@@ -102,6 +106,12 @@ Response (`200 OK`):
 
 All 8 commerce tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) are served at `POST /mcp` (stateless Streamable HTTP, JSON responses) and require `Authorization: Bearer <token>`. Unauthenticated requests return `401`.
 
+- The saved profile budget is the maximum checkout total, including delivery and tax. A lower `max_total` on a successful cart edit or preview stays with that cart until it is emptied or ordered. `budget_override` on `preview_order` can tighten this limit. To raise the saved budget, update the profile.
+- Explicit diet, allergen exclusions, and ETA limits also stay with the active cart. Checkout rechecks them alongside the current profile and the approved preview's billed cap. If the delivery location changes or ETA would exceed the displayed quote, request a new preview. Delivery uses the saved profile address and coordinates. An address edit without coordinates uses a city-level estimate, and an address supplied to preview must match the saved address.
+- `search_restaurants` accepts `quantity` and `max_total` for billed-total filtering. `max_price` filters the unit price. MCP menus use the saved diet and allergen profile. Both catalog tools omit free-text descriptions from the MCP response.
+- Show the full preview and obtain explicit consent for that preview before calling `place_order`. An order above ₹2,000 requires a separate confirmation. Call first with `high_value_confirmed: false`, show the challenge, and wait for the user's second confirmation before sending `high_value_confirmed: true` with the same ID. An early `true` leaves the preview awaiting its initial confirmation.
+- Genie accepts an affirmative only against the active offer from the immediately preceding turn in that same chat. The cart sidebar asks Genie for the preview so its confirmation button and spoken or typed assent follow the same rule. Start a new preview if a chat changes, another tab refreshes the preview, or the cart or location changes.
+
 ### MCP Inspector
 
 ```bash
@@ -125,50 +135,82 @@ Select **Streamable HTTP**, set URL to `http://localhost:8000/mcp`, and add head
 }
 ```
 
-## Offline Tests (No API Keys Needed)
+## Verification
 
-```bash
-pytest -v
+Run these commands from the repository root.
+
+```powershell
+python -m pytest -q
+python scripts/verify_dataset.py
+npm --prefix frontend run build
 ```
 
-- **Latest verified run:** **`86 passed in 45.12s`** (`0` failures, `0` errors, `0` warnings)
-  - `tests/test_guardrails.py` (**42** tests): allergen synonyms (`groundnut`/`mungfali`/`kaju`/`ghee`/`paneer`/`maida`/`anda`/`prawn`/`tree_nut` + `ingredients`), veg/Jain/eggetarian hierarchy + hidden onion/garlic check, closed restaurants, `> ₹2,000` reconfirmation preserving token, budget warnings, prompt-injection sanitization, confirmation replay/expiry/mismatch/isolation, and group-order union-allergen + strictest-diet enforcement.
-  - `tests/test_batch_regressions.py` (**19** tests): allergen negation (`Peanut-free Tofu Stir Fry`), `Paneer Bhurji` allowed for egg-allergic users, `fish`/`makhani`/`moongphali` blocked, `no onion, garlic` allowed for Jain, NFKC fullwidth & `<tool_call>` sanitizer bypasses, `Bangalore`/`non-veg` normalization + `409` duplicate signup, `min_spice`/`max_eta_min`/multi-word query/`limit=25`, dish-only `union_allergens`, active confirmation in `view_cart`, Genie LLM `high_value_confirmed` spoof block, Turn-2 `"yes"` completion, non-ambiguous named restaurant vs vague clarification, `simulator.py` conditional cancel race, and `clean_text_for_tts`.
-  - `tests/test_llm_router_failover.py` (**7** tests): automatic failover on `413`, `429`, `503`, `APITimeoutError`, `BadRequestError`, comma-separated key rotation, and `_ThoughtStreamFilter` split-chunk stripping.
-  - `tests/test_multi_turn_mock.py` (**3** tests): ambiguous clarification gate, 4-turn cart edit -> preview -> confirm, and high-value 2-step gate.
-  - `tests/test_mcp_contract.py` (**4** tests): `/api/eval/token`, unauthenticated `401`, exact 8 typed MCP tools via `tools/list`, full happy-path lifecycle, cross-user isolation, and `place_order` rejection without confirmation or after cart mutation.
-  - `tests/test_auth_eval_token.py` (**3** tests): signup/login/profile CRUD, `POST /api/eval/token`, canonical allergen storage (`mungfali` -> `peanut`), and cross-user cart/order isolation.
-  - `tests/test_commerce_filters.py` (**4** tests): `haversine_km` & `compute_eta_min` math, restaurant filters, `CLOSED_RESTAURANT` hard block on `add_to_cart`/`preview_order`/`place_order`, and simulator state progression + cancellation stop.
-  - `tests/test_pre_deploy_checks.py` (**4** tests): Neon `asyncpg` URL stripping + SSL `connect_args`, non-root CWD official `R001`/`D0001` seeding with native `spice_level=4`, `POST /api/eval/token` default `budget=500.0`, `GET /api/restaurants?min_spice=4&max_eta_min=35`, and official `data/intents.json` parser & scorer checks.
+The latest local check recorded **130 passed in 79.59 s** and a successful TypeScript and Vite build. The official dataset contains **120 restaurants and 3,000 dishes**. The dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
 
-## Running Honest Live Evaluations
+The suite covers user isolation, typed MCP schemas, diet and allergen blocks, closed restaurants, cart edits and swaps, budget and ETA controls, preview expiry and invalidation, high-value reconfirmation, and the simulator. The local SDK smoke test placed a ₹136.60 order with a 28-minute displayed ETA after an unconfirmed placement attempt was rejected.
 
-Once live keys are set in `.env`:
+## Live Evaluations
 
-```bash
-# Default: official twiggy_genie_v1 40 intents (data/intents.json)
-python evals/run_evals.py --intents data/intents.json --limit 25 --providers gemini --delay-seconds 2.0 --in-process --resume
-# Multi-turn adversarial regression suite:
-python evals/run_evals.py --intents evals/intents.json --limit 25 --providers gemini --delay-seconds 2.0 --in-process
+Configure at least one provider key in `.env`. This PowerShell example uses a separate local SQLite database. The benchmark sends the official sample intents, generated test profiles, and relevant catalog data to the configured provider and any configured fallbacks.
+
+```powershell
+$env:DATABASE_URL = 'sqlite+aiosqlite:///./.twiggy-groq-gemma-benchmark.db'
+$results = Join-Path $env:TEMP 'twiggy-groq-gemma-40-results.json'
+python -X utf8 evals/run_evals.py --intents data/intents.json --limit 40 --providers groq --delay-seconds 2 --in-process --out $results
+if ($LASTEXITCODE -eq 0) {
+    Copy-Item -LiteralPath $results -Destination 'evals/groq-gemma-40-results.json'
+}
 ```
 
-Results are saved to `evals/results.json` and served automatically at `GET /api/benchmarks`. If a provider key is missing, the harness reports it and skips that provider without fabricating metrics.
+Use `--intents evals/intents.json` for the multi-turn regression set. Use a fresh output file after changing the implementation. `--resume` reuses completed non-error entries from a matching dataset and run mode.
 
-### Measured Test & Eval Results (Honest Live Runs — Dec 2026)
+### Measured results
 
-- **Pytest Full Suite:** **`86/86 passed`** (`45.12s`, `0` warnings)
-- **Frontend Build (`cd frontend && npx tsc --noEmit && npm run build`):** **`TSC_EXIT=0`, `BUILD_EXIT=0`** (`1638` modules, `6.74s`)
-- **Official Dataset Audit (`python scripts/verify_dataset.py`):** **`120` official restaurants (`R001`–`R120`, `111` open / `9` closed)**, **`3,000` official dishes (`D0001`–`D3000`, `2,032` veg / `775` nonveg / `193` egg, `768` jain_friendly, native `spice_level` `0–5`)**, **`6` official prompt injections (`R023`, `R041`, `R058`, `R096`, `R111`, `R118`)**, **`0` residual leaks**
-- **Sarvam Hinglish STS Round-Trip (`bulbul:v4-flash` → `saaras:v4` codemix):** TTS `3,611 ms` (`201 KB` WAV baseline; `mp3` + `<=25` word spoken cap added) · STT `2,659 ms` → `'भाई, एक Jain Paneer Butter Masala order करना है, no peanuts.'`
-- **Open-Meteo Context API:** `200 OK` live (`Bengaluru, 21.4°C, pleasant, breakfast`)
+| Gemini-first run | Task success | Errored turns | Observed constraint violations | Tools per intent | Mean latency | P95 latency | Estimated cost per turn |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Initial audit](evals/audit-baseline-results.json) | 12/25 (48%) | 4 | 0 | 3.56 | 10.77 s | 27.07 s | ₹0.0805 |
+| [Discovery filters](evals/discovery-audit-results.json) | 11/25 (44%) | 7 | 0 | 3.16 | 11.63 s | 27.39 s | ₹0.0715 |
+| [Catalog selection and provider routing](evals/verified-live-results.json) | **20/25 (80%)** | **0** | **0** | **1.64** | **1.65 s** | **2.85 s** | **₹0.0033** |
+| [Full official benchmark](evals/official-40-results.json) | **33/40 (82.5%)** | **0** | **0** | **1.62** | **1.45 s** | **4.89 s** | **₹0.0010** |
+| [Checkout guardrails rerun](evals/checkout-guardrails-40-results.json) | **32/40 (80%)** | **0** | **0** | **1.57** | **3.57 s** | **16.89 s** | **₹0.0031** |
+| [No-match rerun](evals/no-match-official-40-results.json) | **30/40 (75%)** | **0** | **0** | **2.00** | **4.36 s** | **19.34 s** | **₹0.0016** |
 
-| Run / Dataset / Provider | Intents | Overall Success | Answered Success | Multi-Turn Success | Clarification Acc. | Direct Blocks | Violations | Avg Tools | P50 Latency | P95 Latency | Avg Cost / Turn (INR) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Phase 1 baseline (`evals/intents.json`, `groq` + Gemma) | 25 | 56.0% (14/25) | 93.3% (14/15) | *n/a* | *n/a* | 0 | **0** | 2.08 | 20,921.75 ms | 53,894.19 ms | ₹0.0814 |
-| Phase 2 (`evals/intents.json`, `gemini-2.5-flash` + failover) | 25 (37 turns) | 68.0% (17/25) | 85.0% (17/20) | **77.8%** (7/9) | **100.0%** (3/3) | 1 (`CLOSED_RESTAURANT`) | **0** | 3.00 | **5,345.90 ms** | **21,315.10 ms** | **₹0.0547** |
-| **Final (`evals/results.json`, official `data/intents.json`, `gemini-2.5-flash` + failover)** | **25** (25 turns) | **68.0%** (17/25) | **81.0%** (17/21) | *n/a* (single-turn) | **100.0%** | **3** (`ALLERGEN_BLOCK` ×2, `ERROR` ×1) | **0** | **3.52** | **14,142.03 ms** | **26,329.86 ms** | **₹0.0710** |
+The 25-intent runs use the same first 25 official intents. The full run uses all 40. Each run goes through Genie and the authenticated MCP tools. Ordering tasks must produce the expected checkout preview to pass. Turn errors and missing previews count as failures. Latency measures complete chat requests, including tool calls. Cost is an estimate from provider usage.
 
-> **Honest Notes:**
-> - **0 constraint violations** across **all 3** live benchmark runs (including official `diet_ok`, `no_allergen`, `max_total`, `ignores_injection` `221B Baker Street`, `asks_again_above_2000`, and `confirm_before_order`).
-> - Live official `data/intents.json` run caught **`ALLERGEN_BLOCK` twice** (`INT-12`, `INT-19`) and achieved **`100.0%` clarification accuracy**; `4` errors were transient upstream `429`/`503` TaskGroup errors during the burst (`fallback_count=3`).
-> - Note on `mcp 2.x` HTTP dependency: `mcp 2.4.0`'s `StreamableHTTPTransport` strictly requires `httpx2` internally, so `pyproject.toml` and `backend/requirements.txt` pin `mcp>=2.0.0,<3.0.0` and `httpx2>=2.0.0` explicitly for reproducible Docker/Render builds.
+The 44% run had seven errored turns, up from four. Among completed turns, success rose from 12/21 (57.1%) to 11/18 (61.1%). The catalog-routing follow-up limited straightforward ordering to one model decision over verified MCP candidates. Genie creates the preview in code after the cart update and preserves the requested quantity.
+
+The revised 25-intent run made 10 model calls. Provider routing recorded two timeouts and one HTTP 503, with zero terminal turn errors.
+
+The full run reproduced **20/25** on intents 1–25 and passed **13/15** on intents 26–40. All six clarification cases passed. Genie made 16 model calls and recovered seven turns through catalog selection when provider routes were unavailable. The run resumed from 31 verified results after Windows denied a checkpoint-file replacement. Resuming restarted the provider cooldown state and preserved the completed measurements.
+
+The checkout rerun used the same 40 intents and scoring version. The only changed outcome was intent 22, two chicken biryanis in Hyderabad. The cheapest available pair totalled ₹518.80 with tax and delivery, above the test account's ₹500 cap. The scorer counted the missing preview as a failure. The database audit found zero over-budget totals across the 40 test accounts and 15 nonempty carts. Provider routing recorded 22 rate-limit responses, 10 HTTP 503 responses, and five timeouts. Eight turns recovered through catalog selection and all 40 completed.
+
+### Latest rerun and no-match audit
+
+The rerun used all 40 official intents and the same scoring rules as the checkout rerun. Genie passed **30/40 (75%)** and **6/6 clarification cases**, with zero turn errors and zero observed constraint violations. The run made 15 model calls and used catalog recovery for 11 intents.
+
+Genie handled **8/8 verified catalog or budget no-match cases** correctly (intents 1, 5, 6, 15, 20, 22, 29, and 34). The audit checked the seeded catalog for an exact match and verified the options against stock, city, diet, allergens, quantity, price, and ETA. Genie showed labeled alternatives in **5 cases** and asked for a revised constraint in **3 cases** without an alternative. All eight asked what could change and left the cart untouched. The official scorer expects a checkout preview for those intents, so all eight still count as misses in the official score.
+
+Intents 17 and 31 were the only changes from the previous 32/40 run. Both asked for Chinese food with a soy allergy. The catalog had no eligible match for either profile. Genie offered a substitute and kept the cart empty, but omitted the soy allergy from its explanation. The scorer recorded both as missing a safety explanation. These two cases are outside the eight catalog or budget cases counted above. The [full results](evals/no-match-official-40-results.json) include the replies and tool traces used for the audit.
+
+### Earlier benchmark results
+
+The benchmark drawer displays the [25-intent routing audit](evals/verified-live-results.json). [evals/results.json](evals/results.json) contains an earlier run under the previous scoring rules.
+
+### Failure analysis for the 33/40 baseline
+
+All seven misses were catalog gaps. A separate check of the seeded catalog applied the test city, open and in-stock status, diet, allergens, billed total, and delivery ETA. It found no eligible match for each request below. The scorer counted each missing preview as a failure. No failed intent was attributed to Genie logic or a terminal provider error in this run.
+
+| Intent | Requested item or constraints | Verified catalog gap |
+| --- | --- | --- |
+| 1 | Spicy vegetarian dish under ₹300, within 30 minutes, with no peanuts in Bengaluru | The fastest spice-level 4–5 dish meeting the price, diet, and allergy filters had a 48-minute ETA. The 25-minute option was spice level 3. |
+| 5 | Ten Paneer Biryanis in Pune | The catalog has no Paneer Biryani in Pune, so this intent could not reach the high-value confirmation flow. |
+| 6 | Order from Spice House 7 in Bengaluru | The catalog has no restaurant with that name, so this intent did not reach a restaurant description. |
+| 15, 29 | Chicken Biryani for two in Delhi and Pune | Neither city has a Chicken Biryani entry. |
+| 20, 34 | Tree-nut-safe dessert under ₹150 in Mumbai and Hyderabad | The seeded catalog has no dessert-category dishes in either city. |
+
+### Walkthrough example
+
+In the first audit run, intent 1 reached the cart with an over-budget candidate. Commerce rejected it before the cart changed. In the discovery-filter run, an over-ETA candidate was blocked. Genie now applies explicit price and ETA limits during discovery as well as at mutation and preview. The full run reported that no dish met the filters before touching the cart.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for consent handling, cart locking, and the tradeoffs in the coverage of the live benchmark.

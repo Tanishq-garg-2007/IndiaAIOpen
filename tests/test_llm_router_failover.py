@@ -9,6 +9,12 @@ from openai import APIStatusError, APITimeoutError, BadRequestError
 
 from app.agent import llm_router as module
 from app.agent.llm_router import LLMResult, ProviderTier, _ThoughtStreamFilter, _strip_thoughts
+from app.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def isolation_for_route_cooldowns(monkeypatch):
+    monkeypatch.setattr(module, "_cooldown_until", {})
 
 
 def _status_error(status: int, message: str = "upstream error") -> APIStatusError:
@@ -68,6 +74,48 @@ def test_comma_separated_provider_keys_are_rotated_if_configured(monkeypatch):
     gemini_keys = [tier.api_key for tier in tiers if tier.name == "gemini"]
     assert groq_keys[:2] == ["alpha", "beta"]
     assert gemini_keys[:2] == ["gamma", "delta"]
+
+
+def test_qwen_stays_first_and_gemma_31b_is_first_google_route(monkeypatch):
+    settings = Settings(
+        _env_file=None, groq_api_keys="test-groq",
+        gemini_api_keys="test-google", openrouter_api_key="test-router",
+    )
+    monkeypatch.setattr(module, "get_settings", lambda: settings)
+    for preference in (None, "groq"):
+        tiers, _ = module._order_tiers(preference)
+        models = list(dict.fromkeys(tier.model for tier in tiers))
+        assert models == [
+            "qwen/qwen3.8-27b",
+            "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemma-4-31b-it",
+            "google/gemma-4-31b-it:free",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_cooldown_is_reused_by_the_next_turn(monkeypatch):
+    tiers = [ProviderTier("first", "FIRST_KEY", "one", "https://one", "m1"), ProviderTier("second", "SECOND_KEY", "two", "https://two", "m2")]
+    monkeypatch.setattr(module, "_order_tiers", lambda _pref=None: (tiers, []))
+    monkeypatch.setattr(module, "AsyncOpenAI", lambda **kwargs: SimpleNamespace(close=AsyncMock()))
+    request = httpx.Request("POST", "https://one")
+    failure = APIStatusError(
+        "rate limited", response=httpx.Response(429, request=request, headers={"Retry-After": "60"}), body=None,
+    )
+    calls = []
+
+    async def call(_client, kwargs, _t0):
+        calls.append(kwargs["model"])
+        if kwargs["model"] == "m1":
+            raise failure
+        return LLMResult(content="ok")
+
+    monkeypatch.setattr(module.LLMRouter, "_call_non_streaming", staticmethod(call))
+    messages = [{"role": "user", "content": "hello"}]
+    first = await module.LLMRouter().complete(messages)
+    second = await module.LLMRouter().complete(messages)
+    assert first.attempts[0]["status"] == 429
+    assert second.attempts[0]["reason"] == "cooldown"
+    assert calls == ["m1", "m2", "m2"]
 
 
 def test_strip_thought_blocks_and_split_stream_chunks():

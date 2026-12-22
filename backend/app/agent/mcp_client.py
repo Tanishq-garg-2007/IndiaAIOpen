@@ -15,7 +15,18 @@ from mcp.client.streamable_http import streamable_http_client
 
 from app.config import get_settings
 
-_PRESERVED_SCHEMA_KEYS = ("description", "minimum", "maximum", "enum", "exclusiveMinimum")
+_PRESERVED_SCHEMA_KEYS = (
+    "description",
+    "minimum",
+    "maximum",
+    "enum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "default",
+)
 
 
 def _extract_tool_payload(result: Any) -> dict[str, Any]:

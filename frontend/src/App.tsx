@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   UtensilsCrossed,
   BarChart3,
@@ -10,6 +10,9 @@ import {
   X,
   Check,
   Copy,
+  MapPin,
+  ChevronDown,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   createEvalToken,
@@ -18,7 +21,6 @@ import {
   getMe,
   getToken,
   login,
-  previewOrder,
   setToken,
   signup,
   updateProfile,
@@ -32,7 +34,7 @@ import {
   type TurnTelemetry,
   type UserProfile,
 } from './types';
-import { ChatPanel } from './components/ChatPanel';
+import { ChatPanel, type ChatPanelHandle } from './components/ChatPanel';
 import { CartSidebar } from './components/CartSidebar';
 import { BenchmarkDrawer } from './components/BenchmarkDrawer';
 import { GroupOrderPage } from './components/GroupOrderPage';
@@ -48,11 +50,12 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [cart, setCart] = useState<CartState | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversationId, setConversationId] = useState<string | null>(() => crypto.randomUUID());
   const [latestTelemetry, setLatestTelemetry] = useState<TurnTelemetry | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [previewing, setPreviewing] = useState(false);
+  const chatPanel = useRef<ChatPanelHandle | null>(null);
   const [shareModal, setShareModal] = useState<string | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
 
@@ -95,7 +98,7 @@ export default function App() {
     const u = profile ?? (await getMe());
     setUser(u);
     setMessages([]);
-    setConversationId(null);
+    setConversationId(crypto.randomUUID());
     try {
       const c = await fetchCart();
       setCart(c.cart);
@@ -124,45 +127,7 @@ export default function App() {
   async function handlePreviewOrderFromSidebar() {
     setPreviewing(true);
     try {
-      const preview = await previewOrder();
-      if (preview.ok && preview.cart) {
-        setCart(preview.cart);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            content: preview.high_value_reconfirm_required
-              ? 'Order preview ready! Total exceeds ₹2,000, so please tick the high-value confirmation box before placing.'
-              : 'Order preview ready — review items below and click Confirm & Place Order when ready.',
-            toolTrace: [],
-            preview,
-          },
-        ]);
-      } else if (preview.error) {
-        const err = preview.error;
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            content: '',
-            toolTrace: [],
-            error: `${err.code}: ${err.message}`,
-          },
-        ]);
-      }
-    } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: '',
-          toolTrace: [],
-          error: err instanceof Error ? err.message : 'Preview failed',
-        },
-      ]);
+      await chatPanel.current?.previewCart();
     } finally {
       setPreviewing(false);
     }
@@ -212,26 +177,11 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Editable Profile Badge */}
-            <button
-              type="button"
-              onClick={() => setProfileOpen(true)}
-              className="hidden items-center gap-1.5 rounded-full border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs font-medium text-stone-700 transition hover:border-orange-300 hover:bg-orange-50 sm:inline-flex"
-              title="Edit city, diet, allergens & budget"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              <span>{user.city}</span>
-              <span className="text-stone-300">·</span>
-              <span className="font-semibold text-emerald-700">{user.diet}</span>
-              {user.allergens.length > 0 && (
-                <>
-                  <span className="text-stone-300">·</span>
-                  <span className="text-red-600">no {user.allergens.join(', ')}</span>
-                </>
-              )}
-              <span className="text-stone-300">·</span>
-              <span className="tabular-nums">₹{Math.round(user.budget)}</span>
-            </button>
+            <CityProfileSwitcher
+              user={user}
+              onUserUpdated={setUser}
+              onOpenFullProfile={() => setProfileOpen(true)}
+            />
 
             <button
               type="button"
@@ -267,6 +217,7 @@ export default function App() {
       <main className="mx-auto grid min-h-0 w-full max-w-[1440px] flex-1 grid-cols-1 gap-4 p-3 sm:p-4 lg:grid-cols-12">
         <div className="min-h-0 lg:col-span-8">
           <ChatPanel
+            ref={chatPanel}
             user={user}
             messages={messages}
             setMessages={setMessages}
@@ -472,20 +423,7 @@ function AuthGate({
               guardrails via <code>/api/eval/token</code>.
             </p>
             <div className="grid grid-cols-2 gap-3">
-              <label className="text-xs font-medium text-stone-700">
-                City
-                <select
-                  value={city}
-                  onChange={(e) => setCity(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs outline-none focus:border-orange-400 focus:bg-white"
-                >
-                  {CITIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <CityField value={city} onChange={setCity} />
               <label className="text-xs font-medium text-stone-700">
                 Diet
                 <select
@@ -550,13 +488,31 @@ function AuthGate({
         ) : (
           <form onSubmit={handleAuth} className="mt-5 space-y-3">
             {mode === 'signup' && (
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Full name"
-                required
-                className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-sm outline-none focus:border-orange-400 focus:bg-white"
-              />
+              <>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Full name"
+                  required
+                  className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-sm outline-none focus:border-orange-400 focus:bg-white"
+                />
+                <div className="grid grid-cols-2 gap-3">
+                  <CityField value={city} onChange={setCity} />
+                  <label className="text-xs font-medium text-stone-700">
+                    Diet
+                    <select
+                      value={diet}
+                      onChange={(e) => setDiet(e.target.value as DietType)}
+                      className="mt-1 w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs outline-none focus:border-orange-400 focus:bg-white"
+                    >
+                      <option value="jain">Jain</option>
+                      <option value="veg">Veg</option>
+                      <option value="eggetarian">Eggetarian</option>
+                      <option value="nonveg">Non-veg</option>
+                    </select>
+                  </label>
+                </div>
+              </>
             )}
             <input
               type="email"
@@ -642,20 +598,7 @@ function ProfileModal({
 
         <div className="mt-4 space-y-3 text-xs">
           <div className="grid grid-cols-2 gap-3">
-            <label className="font-medium text-stone-700">
-              City
-              <select
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 outline-none focus:border-orange-400 focus:bg-white"
-              >
-                {CITIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <CityField value={city} onChange={setCity} />
             <label className="font-medium text-stone-700">
               Diet
               <select
@@ -731,6 +674,222 @@ function ProfileModal({
           </button>
         </div>
       </form>
+    </div>
+  );
+}
+
+function isSeededCity(city: string): boolean {
+  return CITIES.some((c) => c.toLowerCase() === city.trim().toLowerCase());
+}
+
+function CityField({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (city: string) => void;
+}) {
+  const matched = CITIES.find((c) => c.toLowerCase() === value.trim().toLowerCase());
+  const [customMode, setCustomMode] = useState(!matched && Boolean(value.trim()));
+
+  return (
+    <div className="text-xs font-medium text-stone-700">
+      <label className="block">
+        City
+        <select
+          value={customMode ? '__custom__' : matched ?? CITIES[0]}
+          onChange={(e) => {
+            if (e.target.value === '__custom__') {
+              setCustomMode(true);
+              if (matched) onChange('');
+            } else {
+              setCustomMode(false);
+              onChange(e.target.value);
+            }
+          }}
+          className="mt-1 w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs outline-none focus:border-orange-400 focus:bg-white"
+        >
+          {CITIES.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+          <option value="__custom__">Other city…</option>
+        </select>
+      </label>
+      {customMode && (
+        <div className="mt-1.5 space-y-1">
+          <input
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="e.g. Podanur"
+            className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs outline-none focus:border-orange-400 focus:bg-white"
+          />
+          {value.trim() && !isSeededCity(value) && (
+            <p className="text-[10px] leading-snug text-amber-700">
+              Demo catalog currently has restaurants in {CITIES.join(', ')}.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CityProfileSwitcher({
+  user,
+  onUserUpdated,
+  onOpenFullProfile,
+}: {
+  user: UserProfile;
+  onUserUpdated: (u: UserProfile) => void;
+  onOpenFullProfile: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [customCity, setCustomCity] = useState('');
+  const [savingCity, setSavingCity] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onClickOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onClickOutside);
+    return () => window.removeEventListener('mousedown', onClickOutside);
+  }, [open]);
+
+  async function selectCity(nextCity: string) {
+    const cleaned = nextCity.trim();
+    if (!cleaned) return;
+    setSavingCity(cleaned);
+    setError(null);
+    try {
+      const updated = await updateProfile({ city: cleaned });
+      onUserUpdated(updated);
+      setCustomCity('');
+      setOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to change city');
+    } finally {
+      setSavingCity(null);
+    }
+  }
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-xs font-medium text-stone-700 transition hover:border-orange-300 hover:bg-orange-50 sm:px-3"
+        title="Switch city or edit diet, allergens & budget"
+        aria-expanded={open}
+      >
+        <MapPin className="h-3.5 w-3.5 shrink-0 text-orange-500" />
+        <span className="max-w-[92px] truncate sm:max-w-none">{user.city}</span>
+        <span className="hidden items-center gap-1.5 sm:inline-flex">
+          <span className="text-stone-300">·</span>
+          <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+          <span className="font-semibold text-emerald-700">{user.diet}</span>
+          {user.allergens.length > 0 && (
+            <>
+              <span className="text-stone-300">·</span>
+              <span className="text-red-600">no {user.allergens.join(', ')}</span>
+            </>
+          )}
+          <span className="text-stone-300">·</span>
+          <span className="tabular-nums">₹{Math.round(user.budget)}</span>
+        </span>
+        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+      </button>
+
+      {open && (
+        <div className="absolute right-0 z-40 mt-2 w-72 rounded-2xl border border-stone-200 bg-white p-3 shadow-xl">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wide text-stone-500">
+              Switch City
+            </span>
+            <span className="text-[10px] text-stone-400">6 seeded cities</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            {CITIES.map((c) => {
+              const active = user.city.toLowerCase() === c.toLowerCase();
+              return (
+                <button
+                  key={c}
+                  type="button"
+                  disabled={savingCity !== null}
+                  onClick={() => void selectCity(c)}
+                  className={`flex items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs font-medium transition ${
+                    active
+                      ? 'bg-orange-500 text-white shadow-sm'
+                      : 'bg-stone-50 text-stone-700 hover:bg-orange-50 hover:text-orange-700'
+                  }`}
+                >
+                  <span>{c}</span>
+                  {savingCity === c ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : active ? (
+                    <Check className="h-3 w-3" />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void selectCity(customCity);
+            }}
+            className="mt-2.5 flex items-center gap-1.5"
+          >
+            <input
+              value={customCity}
+              onChange={(e) => setCustomCity(e.target.value)}
+              placeholder="Other city (e.g. Podanur)"
+              className="min-w-0 flex-1 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-xs outline-none focus:border-orange-400 focus:bg-white"
+            />
+            <button
+              type="submit"
+              disabled={!customCity.trim() || savingCity !== null}
+              className="rounded-xl bg-stone-900 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-stone-800 disabled:opacity-40"
+            >
+              Set
+            </button>
+          </form>
+
+          {!isSeededCity(user.city) && (
+            <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[10px] leading-snug text-amber-800">
+              <strong>{user.city}</strong> has no seeded restaurants yet. Pick one of the 6 cities above to browse menus.
+            </p>
+          )}
+
+          {error && (
+            <p className="mt-2 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
+              {error}
+            </p>
+          )}
+
+          <div className="mt-2.5 border-t border-stone-100 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenFullProfile();
+              }}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs font-semibold text-stone-700 transition hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Edit Diet, Allergens &amp; Budget ({user.diet} · ₹{Math.round(user.budget)})
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

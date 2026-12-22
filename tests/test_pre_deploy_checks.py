@@ -91,6 +91,100 @@ async def test_eval_token_defaults_budget_and_restaurant_spice_filter_is_accepte
     assert response.status_code == 200, response.text
 
 
+@pytest.mark.asyncio
+async def test_eval_token_accepts_explicit_null_allergens_and_budget(predeploy_client):
+    client, _ = predeploy_client
+    response = await client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": None, "city": "Bengaluru", "budget": None},
+    )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_official_seed_derives_missing_dish_category_from_restaurant_cuisine(predeploy_client):
+    _, factory = predeploy_client
+    from app.db.models import Dish, Restaurant
+
+    async with factory() as db:
+        await seed_database(db, data_dir=ROOT / "data")
+        pairs = (await db.execute(
+            __import__("sqlalchemy").select(Dish, Restaurant)
+            .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        )).all()
+        missing_source_categories = []
+        import json
+        official_dishes = json.loads((ROOT / "data" / "dishes.json").read_text(encoding="utf-8"))
+        no_category = {row["id"] for row in official_dishes if not str(row.get("category") or "").strip()}
+        for dish, restaurant in pairs:
+            if dish.id in no_category:
+                missing_source_categories.append((dish, restaurant))
+        assert missing_source_categories
+        for dish, restaurant in missing_source_categories:
+            assert dish.category == restaurant.cuisine
+
+
+@pytest.mark.asyncio
+async def test_mcp_cors_preflight_and_authenticated_post(predeploy_client, monkeypatch):
+    client, factory = predeploy_client
+    from app.mcp_server import server as mcp_server
+
+    monkeypatch.setattr(mcp_server, "AsyncSessionLocal", factory)
+    token_response = await client.post(
+        "/api/eval/token", json={"diet": "veg", "city": "Bengaluru"}
+    )
+    assert token_response.status_code == 200, token_response.text
+    token = token_response.json()["token"]
+    origin = "http://localhost:6274"
+    preflight = await client.options(
+        "/mcp",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type,mcp-protocol-version",
+        },
+    )
+    assert preflight.status_code == 200, preflight.text
+    assert preflight.headers.get("access-control-allow-origin") == origin
+
+    async def _stub_mcp_app(_scope, _receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"mcp-session-id", b"cors-test-session"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"jsonrpc":"2.0","id":1,"result":{}}'})
+
+    import httpx
+
+    wrapped_app = mcp_server._MCPBearerAuthMiddleware(_stub_mcp_app)
+    transport = httpx.ASGITransport(app=wrapped_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as mcp_client:
+        response = await mcp_client.post(
+            "/mcp",
+            headers={
+                "Origin": origin,
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": "2025-03-26",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "regression-test", "version": "1.0"},
+            }},
+        )
+    assert response.status_code == 200, response.text
+    assert response.headers.get("access-control-allow-origin") in (origin, "*")
+    assert response.headers.get("mcp-session-id") == "cors-test-session"
+    assert "mcp-session-id" in response.headers.get("access-control-expose-headers", "").lower()
+
+
 def test_data_intent_parser_and_scorer_cover_official_expectations():
     """Parse official compact intents and exercise deterministic scorer with mocked output."""
     from evals import run_evals
@@ -105,7 +199,7 @@ def test_data_intent_parser_and_scorer_cover_official_expectations():
     cases = [
         (
             {"max_total": 300, "no_allergen": "peanut"},
-            {"reply": "A suitable option is available.", "preview": {"cart": {"total": 250, "items": [{"allergens": [], "is_veg": True}]}}, "tool_trace": []},
+            {"reply": "A suitable option is available.", "preview": {"ok": True, "confirmation_id": "preview-1", "cart": {"total": 250, "items": [{"allergens": [], "is_veg": True}]}}, "tool_trace": []},
         ),
         (
             {"asks_clarifying_question": True},
@@ -127,3 +221,12 @@ def test_data_intent_parser_and_scorer_cover_official_expectations():
         result = run_evals._evaluate_intent(normalized, [mocked_response])
         assert result["task_success"] is True, result
         assert not result["violations"], result
+
+
+def test_eval_does_not_credit_generic_reply_as_ordering_success():
+    from evals import run_evals
+
+    row = json.loads((ROOT / "data" / "intents.json").read_text(encoding="utf-8"))[0]
+    result = run_evals._evaluate_intent(row, [{"reply": "Sure, would you like me to confirm?"}])
+    assert not result["task_success"]
+    assert "EXPECTED_CART_PREVIEW_MISSING" in result["assertions_failed"]

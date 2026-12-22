@@ -8,13 +8,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.commerce.helpers import _effective_dish_allergens, _is_dish_safe_for_user
 from app.db.models import Dish, Restaurant, User
-from app.guardrails.safety import check_allergen_conflict, check_diet_conflict
 from app.guardrails.sanitizer import sanitize_text
-from app.schemas.contracts import DietType
 
 logger = logging.getLogger(__name__)
 
@@ -145,15 +144,12 @@ async def get_contextual_suggestions(
     window, ist_str = get_ist_meal_window()
     weather = await fetch_weather(user.city)
     tags = list(dict.fromkeys(weather.get("tags", []) + MEAL_KEYWORDS.get(window, [])))
-    diet = DietType(user.diet) if isinstance(user.diet, str) else user.diet
-    allergens = list(user.allergens or [])
-
     stmt = (
         select(Dish, Restaurant)
         .join(Restaurant, Dish.restaurant_id == Restaurant.id)
         .where(
             Restaurant.is_open.is_(True),
-            Restaurant.city == user.city,
+            func.lower(Restaurant.city) == (user.city or "").lower(),
             Dish.in_stock.is_(True),
         )
     )
@@ -168,9 +164,7 @@ async def get_contextual_suggestions(
 
     scored: list[tuple[float, dict[str, Any]]] = []
     for dish, rest in rows:
-        if check_diet_conflict(diet, dish.is_veg, dish.jain_friendly, dish.contains_egg):
-            continue
-        if check_allergen_conflict(allergens, list(dish.allergens or []), dish.name, dish.description or ""):
+        if not _is_dish_safe_for_user(user, dish):
             continue
 
         haystack = f"{dish.name} {dish.category} {dish.description or ''} {rest.cuisine}".lower()
@@ -193,7 +187,7 @@ async def get_contextual_suggestions(
                 "spice_level": dish.spice_level,
                 "rating": dish.rating,
                 "prep_time_min": dish.prep_time_min,
-                "allergens": list(dish.allergens or []),
+                "allergens": _effective_dish_allergens(dish),
                 "description_untrusted": clean_desc,
                 "injection_sanitized": sanitized,
                 "match_score": round(score, 2),

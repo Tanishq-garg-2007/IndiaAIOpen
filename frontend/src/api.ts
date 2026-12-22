@@ -310,11 +310,13 @@ export async function streamChat(
       }
       if (dataLines.length === 0) continue;
       const rawData = dataLines.join('\n');
+      let data: unknown = rawData;
       try {
-        onEvent(eventName, JSON.parse(rawData));
+        data = JSON.parse(rawData);
       } catch {
-        onEvent(eventName, rawData);
+        // Some SSE servers send plain text events.
       }
+      onEvent(eventName, data);
     }
   }
 }

@@ -2,10 +2,13 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+_DEVELOPMENT_JWT_SECRET = "dev-secret-change-in-production-32-bytes"
 
 
 class Settings(BaseSettings):
@@ -13,9 +16,12 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./twiggy.db"
 
-    jwt_secret: str = "dev-secret-change-in-production-32-bytes"
+    app_env: Literal["development", "test", "production"] = "development"
+    jwt_secret: str = _DEVELOPMENT_JWT_SECRET
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
+    enable_eval_tokens: bool | None = None
+    eval_token_expire_minutes: int = Field(default=60, ge=1, le=1440)
 
     groq_api_key: str = ""
     groq_api_keys: str = ""
@@ -25,8 +31,8 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_api_keys: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    gemini_model: str = "gemma-4-31b-it"
-    gemini_fallback_model: str = "gemma-4-26b-a4b-it"
+    gemini_model: str = "gemini-3-flash-preview"
+    gemini_fallback_model: str = "gemini-3.1-flash-lite"
 
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
@@ -48,6 +54,17 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def eval_tokens_enabled(self) -> bool:
+        return self.enable_eval_tokens if self.enable_eval_tokens is not None else self.app_env != "production"
+
+    def validate_startup(self) -> None:
+        secret = self.jwt_secret.strip()
+        if self.app_env == "production" and (
+            len(secret.encode("utf-8")) < 32 or secret == _DEVELOPMENT_JWT_SECRET
+        ):
+            raise RuntimeError("Production requires a unique JWT_SECRET of at least 32 bytes.")
 
 
 @lru_cache(maxsize=1)

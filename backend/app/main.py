@@ -27,6 +27,7 @@ _mcp_app = create_mcp_http_app()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    get_settings().validate_startup()
     await init_db()
     async with AsyncSessionLocal() as session:
         await seed_database(session)
@@ -40,14 +41,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["mcp-session-id", "X-TTS-Ms"],
-)
+_cors_kwargs: dict[str, object] = {
+    "allow_origins": settings.cors_origin_list,
+    "allow_credentials": True,
+    "allow_methods": ["*"],
+    "allow_headers": ["*"],
+    "expose_headers": ["mcp-session-id", "X-TTS-Ms"],
+}
+if settings.app_env != "production":
+    _cors_kwargs["allow_origin_regex"] = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 
 @app.get("/health", tags=["health"])

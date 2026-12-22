@@ -32,10 +32,12 @@ logger = logging.getLogger(__name__)
 # Gemini/OpenRouter free-tier Gemma routes default to $0.0 unless paid billing is used.
 PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
     "qwen/qwen3.8-27b": (0.27, 0.85),
-    "llama-3.3-70b-versatile": (0.59, 0.79),
-    "gemini-2.5-flash": (0.15, 0.60),
+    "openai/gpt-oss-120b": (0.15, 0.60),
+    "openai/gpt-oss-20b": (0.075, 0.30),
     "gemma-4-31b-it": (0.0, 0.0),
     "gemma-4-26b-a4b-it": (0.0, 0.0),
+    "gemini-3-flash-preview": (0.0, 0.0),
+    "gemini-3.1-flash-lite": (0.0, 0.0),
     "google/gemma-4-31b-it:free": (0.0, 0.0),
 }
 
@@ -43,8 +45,6 @@ DEFAULT_TIMEOUT_SECONDS = 8.0
 FALLBACK_TIMEOUT_SECONDS = 15.0
 _BACKOFF_DELAYS = (1.0,)
 _DAILY_QUOTA_KEYWORDS = ("requests per day", "rpd", "daily")
-_GEMINI_FLASH_MODEL = "gemini-2.5-flash"
-_GEMINI_MODELS = ("gemini-2.5-flash", "gemma-4-26b-a4b-it", "gemma-4-31b-it")
 _THOUGHT_COMPLETE_RE = re.compile(r"<(thought|think)>.*?</\1>\s*", re.DOTALL | re.IGNORECASE)
 _THOUGHT_UNCLOSED_RE = re.compile(r"<(thought|think)>.*$", re.DOTALL | re.IGNORECASE)
 _OPEN_THOUGHT_RE = re.compile(r"<(thought|think)>", re.IGNORECASE)
@@ -162,6 +162,16 @@ class ProviderTier:
     model: str
 
 
+# Shared across turns so new requests skip temporarily unavailable routes.
+_cooldown_until: dict[ProviderTier, float] = {}
+
+
+class ProviderUnavailable(RuntimeError):
+    def __init__(self, attempts: list[dict[str, Any]], message: str = "No configured LLM route is available.") -> None:
+        super().__init__(message)
+        self.attempts = attempts
+
+
 @dataclass
 class ToolCallData:
     id: str
@@ -217,35 +227,41 @@ def _build_tiers() -> list[ProviderTier]:
     openrouter_key = settings.openrouter_api_key.strip()
 
     tiers: list[ProviderTier] = []
+    groq_models = [settings.groq_model]
     if groq_keys:
-        for key in groq_keys:
+        for model_name in groq_models:
+            for key in groq_keys:
+                tiers.append(
+                    ProviderTier(
+                        name="groq",
+                        env_key="GROQ_API_KEY",
+                        api_key=key,
+                        base_url=settings.groq_base_url,
+                        model=model_name,
+                    )
+                )
+    else:
+        for model_name in groq_models:
             tiers.append(
                 ProviderTier(
                     name="groq",
                     env_key="GROQ_API_KEY",
-                    api_key=key,
+                    api_key="",
                     base_url=settings.groq_base_url,
-                    model=settings.groq_model,
+                    model=model_name,
                 )
             )
-    else:
-        tiers.append(
-            ProviderTier(
-                name="groq",
-                env_key="GROQ_API_KEY",
-                api_key="",
-                base_url=settings.groq_base_url,
-                model=settings.groq_model,
-            )
-        )
 
+    gemini_models = list(
+        dict.fromkeys(
+            m.strip()
+            for m in (settings.gemini_model, settings.gemini_fallback_model, "gemma-4-31b-it")
+            if m and m.strip()
+        )
+    )
     if gemini_keys:
-        for model_name in _GEMINI_MODELS:
-            tier_name = (
-                "gemini-flash"
-                if model_name == _GEMINI_FLASH_MODEL
-                else ("gemini" if model_name == "gemma-4-26b-a4b-it" else "gemini-fallback")
-            )
+        for index, model_name in enumerate(gemini_models):
+            tier_name = "gemini" if index == 0 else "gemini-fallback"
             for key in gemini_keys:
                 tiers.append(
                     ProviderTier(
@@ -259,11 +275,11 @@ def _build_tiers() -> list[ProviderTier]:
     else:
         tiers.append(
             ProviderTier(
-                name="gemini-flash",
+                name="gemini",
                 env_key="GEMINI_API_KEY",
                 api_key="",
                 base_url=settings.gemini_base_url,
-                model=_GEMINI_FLASH_MODEL,
+                model=settings.gemini_model,
             )
         )
 
@@ -316,10 +332,25 @@ def _is_transient_rate_or_503(exc: Exception) -> bool:
     return False
 
 
-def _is_bad_request_400(exc: Exception) -> bool:
-    if isinstance(exc, BadRequestError):
-        return True
-    return isinstance(exc, APIStatusError) and (getattr(exc, "status_code", 0) or 0) == 400
+def _retry_after_seconds(exc: Exception) -> float:
+    if not isinstance(exc, APIStatusError):
+        return 0.0
+    try:
+        return max(0.0, float(exc.response.headers.get("retry-after", "")))
+    except ValueError:
+        return 0.0
+
+
+def _cooldown_seconds(exc: Exception) -> float:
+    status = getattr(exc, "status_code", None)
+    if status == 429:
+        base = 300.0 if _is_daily_quota_error(exc) else 20.0
+        return min(900.0, max(base, _retry_after_seconds(exc)))
+    if status in (401, 403, 404):
+        return 300.0
+    if status == 503 or isinstance(exc, (APITimeoutError, APIConnectionError)):
+        return 15.0
+    return 0.0
 
 
 def _is_failover_error(exc: Exception) -> bool:
@@ -328,7 +359,7 @@ def _is_failover_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, APIStatusError):
         status = getattr(exc, "status_code", 0) or 0
-        if status in (404, 413, 429) or status >= 500:
+        if status in (401, 403, 404, 413, 429) or status >= 500:
             return True
         if status == 400:
             msg = str(exc).lower()
@@ -400,7 +431,7 @@ class LLMRouter:
         *,
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.2,
-        max_tokens: int = 768,
+        max_tokens: int = 2048,
         preferred_provider: str | None = None,
         on_token: Callable[[str], Awaitable[None]] | None = None,
         db: AsyncSession | None = None,
@@ -409,14 +440,16 @@ class LLMRouter:
         tiers, missing_keys = _order_tiers(preferred_provider)
         if not tiers:
             keys_str = ", ".join(missing_keys) if missing_keys else "GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY"
-            raise RuntimeError(
-                f"No LLM API key configured. Set at least one of: {keys_str}"
-            )
+            raise ProviderUnavailable([], f"No LLM API key configured. Set at least one of: {keys_str}")
 
         attempts: list[dict[str, Any]] = []
         last_error: Exception | None = None
 
         for idx, tier in enumerate(tiers):
+            if _cooldown_until.get(tier, 0) > time.monotonic():
+                attempts.append({"provider": tier.name, "model_id": tier.model, "reason": "cooldown"})
+                continue
+            _cooldown_until.pop(tier, None)
             tier_timeout = self.timeout_seconds if idx == 0 else max(self.timeout_seconds, FALLBACK_TIMEOUT_SECONDS)
             has_spare_key_same_model = any(
                 t.name == tier.name and t.model == tier.model for t in tiers[idx + 1 :]
@@ -441,43 +474,10 @@ class LLMRouter:
                 for retry_idx in range(max_retries + 1):
                     t0 = time.perf_counter()
                     try:
-                        try:
-                            if on_token is not None:
-                                result = await self._call_streaming(client, kwargs, t0, on_token)
-                            else:
-                                result = await self._call_non_streaming(client, kwargs, t0)
-                        except Exception as call_exc:
-                            if "extra_body" in kwargs and _is_bad_request_400(call_exc):
-                                logger.warning(
-                                    "Retrying %s without extra_body after 400: %s",
-                                    tier.model,
-                                    call_exc,
-                                )
-                                kwargs_no_extra = {k: v for k, v in kwargs.items() if k != "extra_body"}
-                                try:
-                                    if on_token is not None:
-                                        result = await self._call_streaming(client, kwargs_no_extra, t0, on_token)
-                                    else:
-                                        result = await self._call_non_streaming(client, kwargs_no_extra, t0)
-                                except Exception as retry_exc:
-                                    if _is_failover_error(retry_exc):
-                                        last_error = retry_exc
-                                        attempts.append({
-                                            "provider": tier.name,
-                                            "model_id": tier.model,
-                                            "error": f"{type(retry_exc).__name__}: {retry_exc}",
-                                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                                        })
-                                        logger.warning(
-                                            "LLM tier %s (%s) retry without extra_body failed: %s",
-                                            tier.name,
-                                            tier.model,
-                                            retry_exc,
-                                        )
-                                        break
-                                    raise
-                            else:
-                                raise
+                        if on_token is not None:
+                            result = await self._call_streaming(client, kwargs, t0, on_token)
+                        else:
+                            result = await self._call_non_streaming(client, kwargs, t0)
 
                         cost_usd, cost_inr = estimate_cost(
                             tier.model, result.prompt_tokens, result.completion_tokens
@@ -508,21 +508,24 @@ class LLMRouter:
                         attempts.append({
                             "provider": tier.name,
                             "model_id": tier.model,
-                            "error": f"{type(exc).__name__}: {exc}",
+                            "reason": type(exc).__name__,
+                            "status": getattr(exc, "status_code", None),
                             "elapsed_ms": round(elapsed_ms, 1),
                         })
                         last_error = exc
                         logger.warning(
-                            "LLM tier %s (%s) attempt %d/%d failed in %.1fms: %s",
+                            "LLM tier %s (%s) attempt %d/%d failed in %.1fms (%s, HTTP %s)",
                             tier.name,
                             tier.model,
                             retry_idx + 1,
                             max_retries + 1,
                             elapsed_ms,
-                            exc,
+                            type(exc).__name__,
+                            getattr(exc, "status_code", None),
                         )
-                        if retry_idx < max_retries and _is_transient_rate_or_503(exc):
-                            delay = _BACKOFF_DELAYS[retry_idx]
+                        retry_after = _retry_after_seconds(exc)
+                        if retry_idx < max_retries and retry_after <= 2 and _is_transient_rate_or_503(exc):
+                            delay = max(_BACKOFF_DELAYS[retry_idx], retry_after)
                             logger.info(
                                 "Backing off %.1fs before retrying %s (%s)",
                                 delay,
@@ -533,13 +536,14 @@ class LLMRouter:
                             continue
                         if not _is_failover_error(exc):
                             raise
+                        if cooldown := _cooldown_seconds(exc):
+                            _cooldown_until[tier] = time.monotonic() + cooldown
                         break
             finally:
                 await client.close()
 
-        summary = "; ".join(f"{a['provider']}/{a['model_id']}: {a['error']}" for a in attempts)
-        logger.error("All configured LLM tiers failed: %s", summary)
-        raise RuntimeError(f"All configured LLM tiers failed: {summary}") from last_error
+        logger.warning("No LLM tier available after %d route attempts or skips", len(attempts))
+        raise ProviderUnavailable(attempts) from last_error
 
     async def _call_non_streaming(
         self,
@@ -586,7 +590,7 @@ class LLMRouter:
         try:
             stream = await client.chat.completions.create(**stream_kwargs)
         except BadRequestError as exc:
-            if "extra_body" in kwargs and "stream_options" not in str(exc).lower():
+            if "stream_options" not in str(exc).lower() and "include_usage" not in str(exc).lower():
                 raise
             stream = await client.chat.completions.create(**kwargs, stream=True)
 

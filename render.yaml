@@ -8,6 +8,10 @@ services:
     envVars:
       - key: PYTHONPATH
         value: backend
+      - key: APP_ENV
+        value: production
+      - key: ENABLE_EVAL_TOKENS
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: JWT_SECRET
@@ -18,18 +22,24 @@ services:
         value: "1440"
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_API_KEYS
+        sync: false
       - key: GROQ_BASE_URL
         value: https://api.groq.com/openai/v1
       - key: GROQ_MODEL
         value: qwen/qwen3.8-27b
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
       - key: GEMINI_BASE_URL
         value: https://generativelanguage.googleapis.com/v1beta/openai/
       - key: GEMINI_MODEL
-        value: gemma-4-31b-it
+        value: gemini-3-flash-preview
       - key: GEMINI_FALLBACK_MODEL
-        value: gemma-4-26b-a4b-it
+        value: gemini-3.1-flash-lite
+      - key: EVAL_TOKEN_EXPIRE_MINUTES
+        value: "60"
       - key: OPENROUTER_API_KEY
         sync: false
       - key: OPENROUTER_BASE_URL

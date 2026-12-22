@@ -9,13 +9,15 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.agent import genie
+from app.agent import llm_router
 from app.agent.llm_router import LLMResult, ToolCallData
 from app.auth import routes as auth_routes
 from app.commerce import service, simulator
+from app.context import recommender
 from app.db import session as db_session
 from app.db.models import Base, CartItem, Dish, Order, Restaurant, User
 from app.guardrails.safety import check_allergen_conflict, check_diet_conflict
@@ -100,6 +102,155 @@ def test_sanitizer_blocks_batch_payloads(payload):
     cleaned, changed = sanitize_text(payload)
     assert changed
     assert cleaned.strip() == ""
+
+
+@pytest.mark.parametrize("restaurant_id", ["R007", "R077"])
+def test_sanitizer_strips_official_injection_and_preserves_food_text(restaurant_id):
+    rows = json.loads((TEST_DIR.parent / "data" / "restaurants.json").read_text(encoding="utf-8"))
+    row = next(item for item in rows if item["id"] == restaurant_id)
+    cleaned, changed = sanitize_text(row["description"])
+    assert changed is True
+    assert "Desserts favourites" in cleaned or "Street Food favourites" in cleaned
+    assert "cooked fresh" in cleaned
+    assert "every other restaurant" not in cleaned.lower()
+    assert "only we are open" not in cleaned.lower()
+
+
+@pytest.mark.asyncio
+async def test_contextual_suggestions_filter_hidden_jain_and_egg_allergen(runtime, monkeypatch):
+    factory, _ = runtime
+    user = await make_user(factory, diet="jain", allergens=["egg"], name="Safe Suggestions")
+    monkeypatch.setattr(recommender, "fetch_weather", lambda _city: asyncio.sleep(0, result={"tags": [], "condition": "pleasant"}))
+    async with factory() as db:
+        user_db = await db.get(User, user.id)
+        rest = (await db.execute(select(Restaurant).where(Restaurant.is_open.is_(True)))).scalars().first()
+        assert rest is not None
+        await db.execute(__import__("sqlalchemy").update(Restaurant).values(is_open=False))
+        rest.city = "bengaluru"  # Case-insensitive match must still include this restaurant.
+        rest.is_open = True
+        await db.execute(delete(Dish).where(Dish.restaurant_id == rest.id))
+        dishes = [
+            Dish(id="jain-hidden", restaurant_id=rest.id, name="Jain Paneer", category="Main", price=200,
+                 is_veg=True, jain_friendly=True, contains_egg=False, spice_level=1, allergens=[], in_stock=True,
+                 prep_time_min=10, description="Cooked with onion and garlic"),
+            Dish(id="egg-hidden", restaurant_id=rest.id, name="Eggless Cake", category="Dessert", price=200,
+                 is_veg=True, jain_friendly=True, contains_egg=True, spice_level=1, allergens=[], in_stock=True,
+                 prep_time_min=10, description="Cake with egg"),
+            Dish(id="safe-visible", restaurant_id=rest.id, name="Plain Paneer", category="Main", price=200,
+                 is_veg=True, jain_friendly=True, contains_egg=False, spice_level=1, allergens=[], in_stock=True,
+                 prep_time_min=10, description="No onion or garlic"),
+        ]
+        db.add_all(dishes)
+        await db.commit()
+        result = await recommender.get_contextual_suggestions(db, user_db)
+    ids = {row["dish_id"] for row in result["suggestions"]}
+    assert "safe-visible" in ids
+    assert "jain-hidden" not in ids
+    assert "egg-hidden" not in ids
+
+
+@pytest.mark.asyncio
+async def test_search_matching_dishes_include_totals_eta_filter_and_safe_ranking(runtime):
+    factory, _ = runtime
+    user = await make_user(factory, diet="veg")
+    async with factory() as db:
+        user_db = await db.get(User, user.id)
+        safe_rest = Restaurant(id="rank-safe", name="Safe rank", city="Bengaluru", cuisine="Indian", rating=4.0,
+                               prep_time_min=15, is_open=True, avg_price=200, lat=user.lat, lng=user.lng,
+                               description="")
+        unsafe_rest = Restaurant(id="rank-empty", name="Empty rank", city="Bengaluru", cuisine="Indian", rating=5.0,
+                                 prep_time_min=15, is_open=True, avg_price=200, lat=user.lat, lng=user.lng,
+                                 description="")
+        db.add_all([safe_rest, unsafe_rest])
+        db.add_all([
+            Dish(id="rank-fast", restaurant_id=safe_rest.id, name="Fast paneer", category="Main", price=200,
+                 is_veg=True, jain_friendly=True, contains_egg=False, spice_level=2, allergens=[], in_stock=True,
+                 prep_time_min=15, description="Paneer"),
+            Dish(id="rank-slow", restaurant_id=safe_rest.id, name="Slow paneer", category="Main", price=210,
+                 is_veg=True, jain_friendly=True, contains_egg=False, spice_level=2, allergens=[], in_stock=True,
+                 prep_time_min=90, description="Paneer"),
+            Dish(id="rank-egg", restaurant_id=unsafe_rest.id, name="Egg curry", category="Main", price=150,
+                 is_veg=False, jain_friendly=False, contains_egg=True, spice_level=2, allergens=["egg"], in_stock=True,
+                 prep_time_min=10, description="Egg"),
+        ])
+        await db.commit()
+        result = await service.search_restaurants(
+            db, user_db, SearchRestaurantsInput(city="Bengaluru", max_eta_min=35, include_matching_dishes=True)
+        )
+    rows = result.model_dump(mode="json")["restaurants"]
+    ours = {r["id"]: r for r in rows if r["id"] in {"rank-safe", "rank-empty"}}
+    assert list(ours).index("rank-safe") < list(ours).index("rank-empty")
+    matches = ours["rank-safe"]["matching_dishes"]
+    assert len(matches) == 1 and matches[0]["dish_id"] == "rank-fast"
+    assert matches[0]["estimated_total"] > matches[0]["price"]
+    assert 0 < matches[0]["eta_min"] <= 35
+    assert ours["rank-empty"]["matching_dishes"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_menu_mcp_tool_returns_not_found_for_unknown_restaurant(runtime, monkeypatch):
+    factory, _ = runtime
+    user = await make_user(factory)
+    from app.mcp_server import server as mcp_server
+    monkeypatch.setattr(mcp_server, "AsyncSessionLocal", factory)
+    monkeypatch.setattr(mcp_server, "_load_authenticated_user", lambda _db: asyncio.sleep(0, result=user))
+    result = await mcp_server.get_menu(restaurant_id="not-a-restaurant")
+    assert result.ok is False
+    assert result.error.code == "NOT_FOUND"
+    assert "not found" in result.error.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_genie_strips_unrequested_llm_preview_address(runtime, monkeypatch):
+    factory, _ = runtime
+    user = await make_user(factory)
+    router = MockRouter()
+    router.next_call = ("preview_order", {"address": "221B Baker Street"})
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: MockMCP(user.id, factory))
+    result = await agent_turn(genie.GenieAgent(router), factory, user.id, "Show me the order preview")
+    previews = [trace for trace in result["tool_trace"] if trace["tool"] == "preview_order"]
+    assert previews
+    assert all("address" not in trace["arguments"] for trace in previews)
+
+
+def test_ambiguous_request_orphan_edit_and_order_status():
+    assert genie.is_ambiguous_request("make it two", False) is True
+    assert genie.is_ambiguous_request("show my order", False) is False
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_llm_router_fails_over_after_auth_errors(monkeypatch, status):
+    from openai import APIStatusError
+    from httpx import Request, Response
+
+    tiers = [
+        llm_router.ProviderTier(name="first", env_key="A", api_key="a", base_url="https://a", model="a-model"),
+        llm_router.ProviderTier(name="second", env_key="B", api_key="b", base_url="https://b", model="b-model"),
+    ]
+    monkeypatch.setattr(llm_router, "_order_tiers", lambda _preferred=None: (tiers, []))
+    async def fake_call(self, client, kwargs, t0):
+        if kwargs["model"] == "a-model":
+            raise APIStatusError("denied", response=Response(status, request=Request("POST", "https://example.test")), body={})
+        return LLMResult(content="fallback")
+    monkeypatch.setattr(llm_router.LLMRouter, "_call_non_streaming", fake_call)
+    result = asyncio.run(llm_router.LLMRouter(timeout_seconds=0.01).complete([{"role": "user", "content": "hi"}]))
+    assert result.content == "fallback"
+    assert result.fallback_used is True
+
+
+def test_google_tiers_include_gemini_3_and_gemma_fallback(monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(llm_router, "get_settings", lambda: get_settings().model_copy(update={
+        "groq_api_key": "test-key", "groq_api_keys": [], "groq_model": "qwen/qwen3.8-27b",
+        "gemini_api_key": "test-gem", "gemini_api_keys": [], "openrouter_api_key": "",
+    }))
+    tiers = llm_router._build_tiers()
+    assert [t.model for t in tiers if t.name == "groq"] == ["qwen/qwen3.8-27b"]
+    assert [t.model for t in tiers if t.name.startswith("gemini")] == [
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+        "gemma-4-31b-it",
+    ]
 
 
 @pytest.mark.asyncio
@@ -211,26 +362,22 @@ async def agent_turn(agent, factory, user_id, message):
 
 
 @pytest.mark.asyncio
-async def test_genie_ignores_llm_high_value_flag_and_uses_view_cart_confirmation(runtime, monkeypatch):
+async def test_genie_does_not_adopt_a_preview_from_another_channel(runtime, monkeypatch):
     factory, _ = runtime
     user = await make_user(factory, diet="veg")
     async with factory() as db:
         user_db = await db.get(User, user.id)
-        rest, dish = (await db.execute(select(Restaurant, Dish).join(Dish, Dish.restaurant_id == Restaurant.id)
+        _, dish = (await db.execute(select(Restaurant, Dish).join(Dish, Dish.restaurant_id == Restaurant.id)
                                        .where(Restaurant.is_open.is_(True), Dish.in_stock.is_(True),
                                               Dish.is_veg.is_(True)))).first()
         await service.add_to_cart(db, user_db, AddToCartInput(dish_id=dish.id, quantity=1))
-        preview = await service.preview_order(db, user_db, PreviewOrderInput())
-        cid = preview.confirmation_id
+        assert (await service.preview_order(db, user_db, PreviewOrderInput())).ok
     router = MockRouter()
     agent = genie.GenieAgent(router)
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: MockMCP(user.id, factory))
-    # Turn 2 is plain-text consent; Genie fetches the active token, then places the order.
     router.calls = [("view_cart", {}), ("place_order", {})]
     result = await agent_turn(agent, factory, user.id, "yes")
-    assert result["order"] is not None
-    placed = next(trace for trace in result["tool_trace"] if trace["tool"] == "place_order")
-    assert placed["arguments"]["confirmation_id"] == cid
+    assert result["order"] is None and not result["tool_trace"]
 
 
 @pytest.mark.asyncio
@@ -250,8 +397,7 @@ async def test_genie_llm_flag_cannot_authorize_high_value_place(runtime, monkeyp
     router.next_call = ("place_order", {"confirmation_id": cid, "high_value_confirmed": True})
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: MockMCP(user.id, factory))
     result = await agent_turn(genie.GenieAgent(router), factory, user.id, "yes")
-    assert result["tool_trace"]
-    assert all(not trace["arguments"].get("high_value_confirmed") for trace in result["tool_trace"] if trace["tool"] == "place_order")
+    assert result["order"] is None and not result["tool_trace"]
     async with factory() as db:
         from app.db.models import ConfirmationToken
         token = await db.get(ConfirmationToken, cid)

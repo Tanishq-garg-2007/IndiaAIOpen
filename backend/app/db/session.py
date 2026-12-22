@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -63,7 +63,14 @@ def _build_engine(url: str) -> AsyncEngine:
         kwargs["pool_pre_ping"] = True
         if sslmode in _SSL_REQUIRED_MODES:
             kwargs["connect_args"] = {"ssl": "require"}
-    return create_async_engine(normalized, **kwargs)
+    engine = create_async_engine(normalized, **kwargs)
+    if normalized.startswith("sqlite"):
+        @event.listens_for(engine.sync_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+    return engine
 
 
 settings = get_settings()
@@ -84,11 +91,24 @@ async def init_db() -> None:
     def _create_and_migrate(sync_conn: Any) -> None:
         Base.metadata.create_all(sync_conn)
         inspector = inspect(sync_conn)
+        user_columns = {column["name"] for column in inspector.get_columns("users")}
+        if "cart_max_total" not in user_columns:
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_max_total FLOAT"))
+        if "cart_restrictions" not in user_columns:
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_restrictions JSON"))
+        if "checkout_offer" not in {column["name"] for column in inspector.get_columns("chat_conversations")}:
+            sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN checkout_offer JSON"))
         if inspector.has_table("confirmation_tokens"):
             cols = {c["name"] for c in inspector.get_columns("confirmation_tokens")}
+            if "checkout_policy" not in cols:
+                sync_conn.execute(text("ALTER TABLE confirmation_tokens ADD COLUMN checkout_policy JSON"))
             if "delivery_address" not in cols:
                 sync_conn.execute(
                     text("ALTER TABLE confirmation_tokens ADD COLUMN delivery_address VARCHAR(500)")
+                )
+            if "reconfirmation_requested" not in cols:
+                sync_conn.execute(
+                    text("ALTER TABLE confirmation_tokens ADD COLUMN reconfirmation_requested BOOLEAN NOT NULL DEFAULT FALSE")
                 )
 
     async with engine.begin() as conn:

@@ -45,7 +45,20 @@ class User(Base):
     diet: Mapped[str] = mapped_column(String(32), nullable=False, default="veg")
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     budget: Mapped[float] = mapped_column(Float, nullable=False, default=500.0)
+    cart_max_total: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cart_restrictions: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class ChatConversation(Base):
+    __tablename__ = "chat_conversations"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    turns: Mapped[int] = mapped_column(Integer, nullable=False)
+    checkout_offer: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class Restaurant(Base):
@@ -156,7 +169,9 @@ class ConfirmationToken(Base):
     cart_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     total: Mapped[float] = mapped_column(Float, nullable=False)
     high_value_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reconfirmation_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     delivery_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    checkout_policy: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

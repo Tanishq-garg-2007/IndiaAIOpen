@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Iterable
 
 from app.schemas.contracts import DietType, GuardrailError
@@ -13,6 +14,8 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "peanuts",
         "groundnut",
         "groundnuts",
+        "arachis",
+        "moongphalli",
         "mungfali",
         "moongfali",
         "moongphali",
@@ -43,6 +46,8 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "rabri",
         "basundi",
         "whey",
+        "casein",
+        "caseinate",
         "buttermilk",
         "chaas",
         "raita",
@@ -58,6 +63,8 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "tree nuts",
         "tree_nut",
         "tree_nuts",
+        "treenut",
+        "treenuts",
         "cashew",
         "cashews",
         "kaju",
@@ -103,7 +110,7 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "bread",
         "noodles",
     ],
-    "soy": ["soy", "soya", "tofu", "edamame", "soy sauce"],
+    "soy": ["soy", "soya", "soybean", "soybeans", "tofu", "edamame", "soy sauce"],
     "shellfish": [
         "shellfish",
         "prawn",
@@ -159,7 +166,8 @@ def normalize_allergens(allergens: Iterable[str] | None) -> set[str]:
         return set()
     normalized: set[str] = set()
     for raw in allergens:
-        term = str(raw).strip().lower()
+        term = unicodedata.normalize("NFKC", str(raw)).casefold().strip()
+        term = re.sub(r"[_\s\-\u2010-\u2015]+", " ", term)
         if not term:
             continue
         canonical = _SYNONYM_TO_CANONICAL.get(term)
@@ -193,21 +201,24 @@ for _canonical, _terms in ALLERGEN_SYNONYMS.items():
     )
     _ALLERGEN_NEGATION_PATTERNS[_canonical] = (_prefix_re, _suffix_re)
 
-_CANONICAL_EXEMPT_TERMS: dict[str, frozenset[str]] = {
-    "gluten": frozenset({
-        "roti", "paratha", "chapati", "naan", "kulcha", "bhatura",
-        "bread", "pasta", "noodles", "semolina",
-    }),
-    "dairy": frozenset({"milk", "cheese", "butter", "cream", "yogurt", "yoghurt"}),
-    "egg": frozenset({"mayo", "mayonnaise"}),
-}
-
-_CANONICAL_EXPLICIT_NEG_RE: dict[str, re.Pattern[str]] = {
-    canonical: re.compile(
-        rf"(?<!\bnot\s)(?:\b(?:no|without|free\s+of)\s*[- ]?{re.escape(canonical)}\b|\b{re.escape(canonical)}\s*[- ]+free\b)",
+_SAFE_COMPOUND_RE: dict[str, re.Pattern[str]] = {
+    "dairy": re.compile(
+        r"\b(?:almond|oat|soy|soya|coconut|rice|cashew|hemp|pea)\s+milk\b"
+        r"|\bvegan\s+(?:butter|cheese|cream|yogurt|yoghurt)\b"
+        r"|\bdairy[- ]free\s+(?:milk|cheese|butter|cream|yogurt|yoghurt)\b",
         re.IGNORECASE,
-    )
-    for canonical in ALLERGEN_SYNONYMS
+    ),
+    "gluten": re.compile(
+        r"\bgluten[- ]free\s+(?:flour|roti|paratha|chapati|naan|kulcha|bhatura|bread|pasta|noodles|semolina)\b"
+        r"|\b(?:almond|rice|buckwheat|millet|oat|coconut|chickpea|gram|besan|ragi|jowar|bajra)\s+flour\b",
+        re.IGNORECASE,
+    ),
+    "egg": re.compile(
+        r"\begg[- ]?free\s+(?:mayo|mayonnaise)\b"
+        r"|\beggless\s+(?:mayo|mayonnaise)\b"
+        r"|\bvegan\s+(?:mayo|mayonnaise)\b",
+        re.IGNORECASE,
+    ),
 }
 
 
@@ -226,7 +237,10 @@ def _strip_allergen_negations(text: str, allergen: str) -> str:
     return suffix_re.sub(" ", scrubbed)
 
 
-_JAIN_TERM_ALT = r"(?:spring\s+onions?|onions?|pya?az|garlic|lehsun|lahsun|shallots?)"
+_JAIN_TERM_ALT = (
+    r"(?:spring\s+onions?|onions?|pya?az|garlic|lehsun|lahsun|shallots?"
+    r"|potato(?:es)?|aloo|alu|carrots?|gajar|radish(?:es)?|mooli|ginger|adrak|beetroot|chukandar)"
+)
 _JAIN_FORBIDDEN_RE = re.compile(rf"\b{_JAIN_TERM_ALT}\b", re.IGNORECASE)
 _JAIN_LIST_FOLLOW_GUARD = (
     r"(?!\s+(?:gravy|paste|sauce|tadka|masala|chutney|butter|bread|naan|roti|paratha|curry|base|powder|oil|rings?|fry|fried|roasted|sauteed|sautéed)\b)"
@@ -297,24 +311,20 @@ def check_allergen_conflict(
         )
 
     ingredients_text = _flatten_text(ingredients)
-    haystack = f"{dish_name} {dish_desc} {ingredients_text}".strip()
+    haystack = unicodedata.normalize("NFKC", f"{dish_name} {dish_desc} {ingredients_text}").strip()
     if haystack:
         matched_allergens: list[str] = []
         matched_terms: list[str] = []
         for allergen in sorted(user_norm):
-            scrubbed = _strip_allergen_negations(haystack, allergen)
+            safe_compound_re = _SAFE_COMPOUND_RE.get(allergen)
+            scrubbed = safe_compound_re.sub(" ", haystack) if safe_compound_re is not None else haystack
+            scrubbed = _strip_allergen_negations(scrubbed, allergen)
             pattern = _ALLERGEN_REGEXES.get(allergen)
             if pattern is not None:
-                exempt_terms = _CANONICAL_EXEMPT_TERMS.get(allergen, frozenset())
-                explicit_neg_re = _CANONICAL_EXPLICIT_NEG_RE.get(allergen)
-                has_explicit_neg = bool(explicit_neg_re and explicit_neg_re.search(haystack))
-                for m in pattern.finditer(scrubbed):
-                    term = m.group(0).lower()
-                    if has_explicit_neg and term in exempt_terms:
-                        continue
+                m = pattern.search(scrubbed)
+                if m is not None:
                     matched_allergens.append(allergen)
-                    matched_terms.append(term)
-                    break
+                    matched_terms.append(m.group(0).lower())
             elif re.search(rf"\b{re.escape(allergen)}\b", scrubbed.lower()):
                 matched_allergens.append(allergen)
                 matched_terms.append(allergen)
@@ -362,9 +372,14 @@ def check_diet_conflict(
     dish_name: str = "",
     dish_desc: str = "",
     ingredients: str | Iterable[str] | None = None,
+    dish_allergens: Iterable[str] | None = None,
 ) -> GuardrailError | None:
     """Enforce deterministic dietary restrictions (including hidden non-Jain text checks)."""
     user_diet = _coerce_diet(diet)
+    if user_diet in (DietType.veg, DietType.jain):
+        contains_egg = contains_egg or bool(check_allergen_conflict(
+            ["egg"], dish_allergens, dish_name, dish_desc, ingredients,
+        ))
 
     if user_diet == DietType.jain:
         if not (is_veg and jain_friendly and not contains_egg):

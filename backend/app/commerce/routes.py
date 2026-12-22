@@ -104,28 +104,34 @@ async def _get_sse_user(
 @router.get("/restaurants", response_model=SearchRestaurantsOutput)
 async def list_restaurants(
     query: str | None = None,
+    restaurant_query: str | None = None,
     dish_query: str | None = None,
     city: str | None = None,
     cuisine: str | None = None,
     diet: DietType | None = None,
     max_price: float | None = Query(default=None, gt=0),
+    max_total: float | None = Query(default=None, gt=0),
+    quantity: int = Query(default=1, ge=1, le=20),
     min_rating: float | None = Query(default=None, ge=0, le=5),
     min_spice: int | None = Query(default=None, ge=0, le=5),
     max_spice: int | None = Query(default=None, ge=0, le=5),
     max_eta_min: int | None = Query(default=None, gt=0),
     exclude_allergens: list[str] | None = Query(default=None),
     only_open: bool = False,
-    limit: int = Query(default=8, ge=1, le=20),
+    limit: int = Query(default=8, ge=1, le=50),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SearchRestaurantsOutput:
     params = SearchRestaurantsInput(
         query=query,
+        restaurant_query=restaurant_query,
         dish_query=dish_query,
         city=city,
         cuisine=cuisine,
         diet=diet,
         max_price=max_price,
+        max_total=max_total,
+        quantity=quantity,
         min_rating=min_rating,
         min_spice=min_spice,
         max_spice=max_spice,
@@ -145,6 +151,7 @@ async def restaurant_menu(
     max_price: float | None = Query(default=None, gt=0),
     min_spice: int | None = Query(default=None, ge=0, le=5),
     max_spice: int | None = Query(default=None, ge=0, le=5),
+    max_eta_min: int | None = Query(default=None, gt=0),
     exclude_allergens: list[str] | None = Query(default=None),
     limit: int = Query(default=15, ge=1, le=50),
     user: User = Depends(get_current_user),
@@ -157,6 +164,7 @@ async def restaurant_menu(
         max_price=max_price,
         min_spice=min_spice,
         max_spice=max_spice,
+        max_eta_min=max_eta_min,
         exclude_allergens=_parse_allergens(exclude_allergens),
         limit=limit,
     )
@@ -392,7 +400,7 @@ async def get_group(
     view = await service.get_group_order(db, code)
     if view is None:
         raise HTTPException(status_code=404, detail=f"Group order '{code}' not found.")
-    return view
+    return view.model_copy(update={"host_user_id": None})
 
 
 @router.post("/group/{code}/join", response_model=GroupOrderView)
@@ -407,7 +415,7 @@ async def join_group(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if view is None:
         raise HTTPException(status_code=404, detail=f"Group order '{code}' not found.")
-    return view
+    return view.model_copy(update={"host_user_id": None})
 
 
 @router.post("/group/{code}/items", response_model=AddGroupItemResponse)
@@ -425,7 +433,8 @@ async def add_group_item(
     )
     if view is None and err and err.code == "NOT_FOUND":
         raise HTTPException(status_code=404, detail=err.message)
-    return AddGroupItemResponse(ok=err is None, group=view, error=err)
+    public_view = view.model_copy(update={"host_user_id": None}) if view is not None else None
+    return AddGroupItemResponse(ok=err is None, group=public_view, error=err)
 
 
 @router.post("/group/{code}/checkout", response_model=AddToCartOutput)

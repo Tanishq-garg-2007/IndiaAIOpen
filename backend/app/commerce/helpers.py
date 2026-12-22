@@ -48,6 +48,32 @@ _QUERY_FILLER_WORDS = frozenset(
         "order",
         "find",
         "get",
+        "lunch",
+        "dinner",
+        "breakfast",
+        "brunch",
+        "meal",
+        "light",
+        "veg",
+        "vegetarian",
+        "jain",
+        "nonveg",
+        "spicy",
+        "mild",
+        "healthy",
+        "free",
+        "without",
+        "no",
+        "under",
+        "below",
+        "within",
+        "want",
+        "craving",
+        "eat",
+        "for",
+        "two",
+        "minutes",
+        "min",
     }
 )
 
@@ -90,10 +116,11 @@ def _restaurant_to_summary(
     matching_dishes: list[dict[str, Any]] | None = None,
 ) -> RestaurantSummary:
     distance = haversine_km(user.lat, user.lng, rest.lat, rest.lng)
+    rname, name_sanitized = sanitize_text(rest.name)
     desc, sanitized = sanitize_text(rest.description)
     return RestaurantSummary(
         id=rest.id,
-        name=rest.name,
+        name=rname or rest.name,
         city=rest.city,
         cuisine=rest.cuisine,
         rating=float(rest.rating),
@@ -105,7 +132,7 @@ def _restaurant_to_summary(
         lat=float(rest.lat),
         lng=float(rest.lng),
         description_untrusted=desc,
-        injection_sanitized=sanitized,
+        injection_sanitized=sanitized or name_sanitized,
         matching_dishes=list(matching_dishes or []),
     )
 
@@ -120,6 +147,7 @@ def _is_dish_safe_for_user(user: User, dish: Dish) -> bool:
         dish.contains_egg,
         dish_name=dish.name,
         dish_desc=cleaned_desc,
+        dish_allergens=dish.allergens,
     ):
         return False
     if check_allergen_conflict(
@@ -132,22 +160,30 @@ def _is_dish_safe_for_user(user: User, dish: Dish) -> bool:
     return True
 
 
-def _dish_to_compact_match(dish: Dish) -> dict[str, Any]:
+def _dish_to_compact_match(dish: Dish, distance_km: float | None = None, quantity: int = 1) -> dict[str, Any]:
     """Compact sanitized dish summary embedded in RestaurantSummary.matching_dishes."""
     name, _ = sanitize_text(dish.name)
-    return {
+    price = round(float(dish.price), 2)
+    payload: dict[str, Any] = {
         "dish_id": dish.id,
         "name": name or dish.name,
-        "price": round(float(dish.price), 2),
+        "category": dish.category,
+        "price": price,
+        "rating": float(dish.rating),
+        "estimated_total": _calc_bill(price * quantity)[-1],
+        "quantity": quantity,
         "spice_level": int(dish.spice_level),
         "prep_time_min": int(dish.prep_time_min),
         "is_veg": bool(dish.is_veg),
         "jain_friendly": bool(dish.jain_friendly),
         "allergens": _effective_dish_allergens(dish),
     }
+    if distance_km is not None:
+        payload["eta_min"] = compute_eta_min(int(dish.prep_time_min), distance_km)
+    return payload
 
 
-def _dish_to_item(dish: Dish, restaurant_name: str = "") -> DishItem:
+def _dish_to_item(dish: Dish, restaurant_name: str = "", distance_km: float | None = None) -> DishItem:
     desc, sanitized = sanitize_text(dish.description)
     return DishItem(
         id=dish.id,
@@ -162,6 +198,7 @@ def _dish_to_item(dish: Dish, restaurant_name: str = "") -> DishItem:
         spice_level=int(dish.spice_level),
         allergens=_effective_dish_allergens(dish),
         prep_time_min=int(dish.prep_time_min),
+        eta_min=compute_eta_min(int(dish.prep_time_min), distance_km) if distance_km is not None else None,
         rating=float(dish.rating),
         in_stock=bool(dish.in_stock),
         description_untrusted=desc,
@@ -221,6 +258,7 @@ def _dish_matches_filters(
         dish.contains_egg,
         dish_name=dish.name,
         dish_desc=cleaned_desc,
+        dish_allergens=dish.allergens,
     ):
         return False
     if exclude_allergens and check_allergen_conflict(
@@ -264,6 +302,7 @@ def _validate_dish_for_user(user: User, dish: Dish, restaurant: Restaurant) -> G
         dish.contains_egg,
         dish_name=dish.name,
         dish_desc=cleaned_desc,
+        dish_allergens=dish.allergens,
     )
     if diet_err is not None:
         return diet_err

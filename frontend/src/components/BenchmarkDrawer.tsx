@@ -236,7 +236,7 @@ export function BenchmarkDrawer({ open, onClose, latestTelemetry }: BenchmarkDra
               </>
             ) : (
               <div className="rounded-xl border border-dashed border-stone-200 p-4 text-xs text-stone-500">
-                No benchmark results yet. Run the eval harness to populate <code>evals/results.json</code>.
+                No benchmark results yet. Run the eval harness to populate <code>evals/verified-live-results.json</code>.
               </div>
             )}
           </section>

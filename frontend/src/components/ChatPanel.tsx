@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import {
   Send,
   Sparkles,
@@ -28,7 +28,12 @@ import { ToolTrace } from './ToolTrace';
 import { OrderTracker } from './OrderTracker';
 import { VoiceConsole } from './VoiceConsole';
 
+export interface ChatPanelHandle {
+  previewCart: () => Promise<void>;
+}
+
 interface ChatPanelProps {
+  ref?: Ref<ChatPanelHandle>;
   user: UserProfile;
   messages: ChatMessage[];
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
@@ -39,6 +44,7 @@ interface ChatPanelProps {
 }
 
 export function ChatPanel({
+  ref,
   user,
   messages,
   setMessages,
@@ -50,7 +56,11 @@ export function ChatPanel({
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [context, setContext] = useState<ContextSuggestionsResponse | null>(null);
-  const [hvChecks, setHvChecks] = useState<Record<string, boolean>>({});
+  const [reconfirmationId, setReconfirmationId] = useState<string | null>(null);
+  const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
+  const [turnNumber, setTurnNumber] = useState(0);
+  const [turnLimit, setTurnLimit] = useState(5);
+  const limitReached = turnNumber >= turnLimit;
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -85,7 +95,9 @@ export function ChatPanel({
     options: { confirmation_id?: string; high_value_confirmed?: boolean } = {},
   ) {
     const text = rawText.trim();
-    if (!text || busy) return;
+    if (!text || busy || limitReached) return;
+    setActivePreviewId(null);
+    setReconfirmationId(null);
 
     const history = messages
       .filter((m) => !m.error && m.content.trim())
@@ -154,12 +166,19 @@ export function ChatPanel({
             }
           } else if (event === 'preview') {
             const preview = data as unknown as PreviewOrderOutput;
+            setReconfirmationId(null);
+            setActivePreviewId(preview.confirmation_id ?? null);
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantMsgId ? { ...m, preview } : m)),
             );
             if (preview.cart) onCartChange(preview.cart);
+          } else if (event === 'reconfirmation') {
+            const id = typeof data.confirmation_id === 'string' ? data.confirmation_id : null;
+            setReconfirmationId(id);
+            setActivePreviewId(id);
           } else if (event === 'order') {
             const order = data as unknown as OrderRecord;
+            setReconfirmationId(null);
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantMsgId ? { ...m, order } : m)),
             );
@@ -174,15 +193,18 @@ export function ChatPanel({
             if (typeof data.conversation_id === 'string') {
               setConversationId(data.conversation_id);
             }
+            const currentTurn = data.turn_number;
+            if (typeof currentTurn === 'number') setTurnNumber((previous) => Math.max(previous, currentTurn));
+            if (typeof data.turn_limit === 'number') setTurnLimit(data.turn_limit);
             const reply = typeof data.reply === 'string' ? data.reply : '';
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId
                   ? {
                       ...m,
-                      content: m.content || reply,
+                      content: reply || m.content,
                       streaming: false,
-                      preview: (data.preview as PreviewOrderOutput | null) ?? m.preview,
+                      preview: 'preview' in data ? (data.preview as PreviewOrderOutput | null) : m.preview,
                       order: (data.order as OrderRecord | null) ?? m.order,
                       telemetry: (data.telemetry as TurnTelemetry | null) ?? m.telemetry,
                     }
@@ -214,8 +236,17 @@ export function ChatPanel({
     }
   }
 
+  useImperativeHandle(ref, () => ({
+    previewCart: () => sendMessage('Preview my cart'),
+  }));
+
   function handleVoiceResult(res: VoiceTurnResponse) {
+    setReconfirmationId(res.reconfirmation_id ?? null);
+    setActivePreviewId(res.reconfirmation_id ?? res.preview?.confirmation_id ?? null);
     if (res.conversation_id) setConversationId(res.conversation_id);
+    const currentTurn = res.turn_number;
+    if (typeof currentTurn === 'number') setTurnNumber((previous) => Math.max(previous, currentTurn));
+    if (typeof res.turn_limit === 'number') setTurnLimit(res.turn_limit);
     if (res.telemetry) onTelemetry(res.telemetry);
     const latencies: VoiceLatencies = {
       stt_ms: res.stt_ms,
@@ -273,6 +304,15 @@ export function ChatPanel({
     ) : (
       <Sun className="h-3.5 w-3.5 text-amber-500" />
     );
+
+  function startNewChat() {
+    setMessages([]);
+    setConversationId(crypto.randomUUID());
+    setReconfirmationId(null);
+    setActivePreviewId(null);
+    setTurnNumber(0);
+    setInput('');
+  }
 
   return (
     <section className="flex h-full flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-sm">
@@ -376,23 +416,16 @@ export function ChatPanel({
                       )}
 
                       {/* Inline Order Preview & Confirm Card */}
-                      {msg.preview && msg.preview.ok && msg.preview.cart && msg.preview.confirmation_id && (
+                      {msg.preview && msg.preview.ok && msg.preview.cart && msg.preview.confirmation_id && !msg.order && (
                         <OrderPreviewCard
                           preview={msg.preview}
-                          hvChecked={!!hvChecks[msg.preview.confirmation_id]}
-                          onToggleHv={(val) =>
-                            setHvChecks((prev) => ({
-                              ...prev,
-                              [msg.preview!.confirmation_id!]: val,
-                            }))
-                          }
-                          disabled={busy}
+                          readyToReconfirm={reconfirmationId === msg.preview.confirmation_id}
+                          disabled={busy || limitReached || activePreviewId !== msg.preview.confirmation_id}
                           onConfirm={() => {
                             const cid = msg.preview!.confirmation_id!;
-                            const hvConfirmed = msg.preview!.high_value_reconfirm_required
-                              ? !!hvChecks[cid]
-                              : false;
-                            void sendMessage('Confirm and place my order', {
+                            const hvConfirmed = reconfirmationId === cid;
+                            const startsHighValue = msg.preview!.high_value_reconfirm_required && !hvConfirmed;
+                            void sendMessage(startsHighValue ? 'Confirm my order' : 'Confirm and place my order', {
                               confirmation_id: cid,
                               high_value_confirmed: hvConfirmed,
                             });
@@ -459,6 +492,20 @@ export function ChatPanel({
 
       {/* Composer */}
       <div className="border-t border-stone-200 bg-white p-3">
+        {limitReached && (
+          <div className="flex items-center justify-between gap-3 text-sm text-stone-700">
+            <span>You've used all {turnLimit} turns. Your cart is saved.</span>
+            <button
+              type="button"
+              onClick={startNewChat}
+              disabled={busy}
+              className="rounded-xl bg-orange-500 px-3 py-2 font-semibold text-white"
+            >
+              Start new chat
+            </button>
+          </div>
+        )}
+        {!limitReached && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -493,6 +540,7 @@ export function ChatPanel({
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
           </button>
         </form>
+        )}
       </div>
     </section>
   );
@@ -500,14 +548,12 @@ export function ChatPanel({
 
 function OrderPreviewCard({
   preview,
-  hvChecked,
-  onToggleHv,
+  readyToReconfirm,
   disabled,
   onConfirm,
 }: {
   preview: PreviewOrderOutput;
-  hvChecked: boolean;
-  onToggleHv: (checked: boolean) => void;
+  readyToReconfirm: boolean;
   disabled: boolean;
   onConfirm: () => void;
 }) {
@@ -546,6 +592,10 @@ function OrderPreviewCard({
         ))}
       </ul>
 
+      {preview.delivery_address && (
+        <p className="mt-2 text-xs text-stone-600">Deliver to {preview.delivery_address}</p>
+      )}
+
       {preview.warnings && preview.warnings.length > 0 && (
         <div className="mt-2.5 space-y-1">
           {preview.warnings.map((w, i) => (
@@ -560,21 +610,6 @@ function OrderPreviewCard({
         </div>
       )}
 
-      {needsHv && (
-        <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-          <input
-            type="checkbox"
-            checked={hvChecked}
-            onChange={(e) => onToggleHv(e.target.checked)}
-            className="mt-0.5 h-4 w-4 accent-red-600"
-          />
-          <span>
-            <strong>High-value confirmation required:</strong> This order exceeds ₹2,000. I confirm
-            placing this order for ₹{cart.total.toFixed(2)}.
-          </span>
-        </label>
-      )}
-
       <div className="mt-3 flex items-center justify-between gap-2">
         <span className="font-mono text-[10px] text-stone-400">
           id: {preview.confirmation_id?.slice(0, 10)}
@@ -582,11 +617,11 @@ function OrderPreviewCard({
         <button
           type="button"
           onClick={onConfirm}
-          disabled={disabled || (needsHv && !hvChecked)}
+          disabled={disabled}
           className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <CheckCircle2 className="h-3.5 w-3.5" />
-          Confirm &amp; Place Order
+          {needsHv ? (readyToReconfirm ? 'Confirm Again & Place Order' : 'Confirm Order') : 'Confirm & Place Order'}
         </button>
       </div>
     </div>

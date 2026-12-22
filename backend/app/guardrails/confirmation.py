@@ -7,6 +7,7 @@ import hmac
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,6 +62,7 @@ async def issue_confirmation(
     high_value_required: bool,
     ttl_seconds: int | None = None,
     delivery_address: str | None = None,
+    checkout_policy: dict[str, Any] | None = None,
 ) -> ConfirmationToken:
     """Create and persist a short-lived single-use confirmation token bound to `user_id` + `cart_hash`."""
     ttl = int(ttl_seconds if ttl_seconds is not None else get_settings().confirmation_ttl_seconds)
@@ -72,6 +74,7 @@ async def issue_confirmation(
         total=round(float(total), 2),
         high_value_required=bool(high_value_required),
         delivery_address=delivery_address,
+        checkout_policy=checkout_policy,
         used=False,
         expires_at=expires_at,
     )
@@ -81,20 +84,13 @@ async def issue_confirmation(
     return token
 
 
-async def consume_and_verify_confirmation(
+async def read_valid_confirmation(
     db: AsyncSession,
     user_id: str,
     confirmation_id: str,
     cart_hash: str,
-    high_value_confirmed: bool = False,
-    auto_commit: bool = True,
-) -> GuardrailError | None:
-    """Verify and atomically consume a confirmation token.
-
-    Returns `None` on success or a `GuardrailError` on any violation.
-    If high-value reconfirmation is required and missing, the token is NOT consumed
-    so the user can re-confirm using the same `confirmation_id`.
-    """
+) -> ConfirmationToken | GuardrailError:
+    """Check ownership, expiry and the cart before trusting a preview's policy."""
     if not confirmation_id or not str(confirmation_id).strip():
         return GuardrailError(
             code="INVALID_CONFIRMATION",
@@ -119,13 +115,6 @@ async def consume_and_verify_confirmation(
             details={"confirmation_id": confirmation_id},
         )
 
-    if token.used:
-        return GuardrailError(
-            code="INVALID_CONFIRMATION",
-            message="Confirmation token has already been used. Please run preview_order for a new token.",
-            details={"confirmation_id": confirmation_id},
-        )
-
     now = datetime.now(timezone.utc)
     if now > _as_utc(token.expires_at):
         return GuardrailError(
@@ -142,19 +131,49 @@ async def consume_and_verify_confirmation(
             details={"confirmation_id": confirmation_id},
         )
 
+    if token.used:
+        return GuardrailError(
+            code="INVALID_CONFIRMATION",
+            message="Confirmation token is no longer active. Please preview the cart again.",
+            details={"confirmation_id": confirmation_id},
+        )
+
+    return token
+
+
+async def consume_and_verify_confirmation(
+    db: AsyncSession,
+    user_id: str,
+    confirmation_id: str,
+    cart_hash: str,
+    high_value_confirmed: bool = False,
+    auto_commit: bool = True,
+) -> GuardrailError | None:
+    """Verify and atomically consume a token after any required reconfirmation."""
+    token = await read_valid_confirmation(db, user_id, confirmation_id, cart_hash)
+    if isinstance(token, GuardrailError):
+        return token
+    bound_hash = _bind_user_cart_hash(user_id, cart_hash)
     threshold = float(get_settings().high_value_threshold_inr)
     requires_high_value = bool(token.high_value_required) or round(float(token.total), 2) > threshold
-    if requires_high_value and not high_value_confirmed:
+    if requires_high_value and (not token.reconfirmation_requested or not high_value_confirmed):
+        reconfirmation_requested = token.reconfirmation_requested or not high_value_confirmed
+        next_step = (
+            "Ask the user to confirm again, then send high_value_confirmed=True with the same confirmation_id."
+            if reconfirmation_requested
+            else "Start confirmation with high_value_confirmed=False before asking the user to confirm again."
+        )
         return GuardrailError(
             code="HIGH_VALUE_RECONFIRM_REQUIRED",
             message=(
                 f"Order total ₹{float(token.total):.2f} exceeds ₹{threshold:.2f}. "
-                "Please re-confirm with high_value_confirmed=True using the same confirmation_id."
+                f"{next_step}"
             ),
             details={
                 "confirmation_id": confirmation_id,
                 "total": round(float(token.total), 2),
                 "threshold": threshold,
+                "reconfirmation_requested": reconfirmation_requested,
             },
         )
 
@@ -166,8 +185,10 @@ async def consume_and_verify_confirmation(
             ConfirmationToken.user_id == user_id,
             ConfirmationToken.cart_hash == bound_hash,
             ConfirmationToken.used.is_(False),
+            ConfirmationToken.expires_at > datetime.now(timezone.utc),
         )
         .values(used=True)
+        .execution_options(synchronize_session="fetch")
     )
     if auto_commit:
         await db.commit()

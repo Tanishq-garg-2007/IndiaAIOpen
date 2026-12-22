@@ -78,9 +78,9 @@ async def chat_stream(
                 high_value_confirmed=body.high_value_confirmed,
             ):
                 yield _format_sse(evt["event"], evt["data"])
-        except Exception as exc:
+        except Exception:
             logger.exception("Error during chat stream turn")
-            yield _format_sse("error", {"message": str(exc), "code": "STREAM_ERROR"})
+            yield _format_sse("error", {"message": "Internal chat stream error. Please try again.", "code": "STREAM_ERROR"})
 
     return StreamingResponse(
         event_gen(),
@@ -113,8 +113,10 @@ async def chat(
         )
     except RuntimeError as exc:
         msg = str(exc)
-        status = 503 if "No LLM API key configured" in msg else 500
-        raise HTTPException(status_code=status, detail=msg) from exc
+        if "No LLM API key configured" in msg:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        logger.exception("Runtime error during chat turn")
+        raise HTTPException(status_code=500, detail="Internal chat error. Please try again.") from exc
 
 
 @router.get("/telemetry/summary")
@@ -176,9 +178,14 @@ async def telemetry_summary(
 
 @router.get("/benchmarks")
 async def get_benchmarks() -> dict[str, Any]:
+    evals_dir = Path(__file__).resolve().parents[3] / "evals"
     candidates = [
-        Path("evals/results.json"),
-        Path(__file__).resolve().parents[3] / "evals" / "results.json",
+        evals_dir / "official-40-results.json",
+        evals_dir / "default-groq-40-results.json",
+        evals_dir / "no-match-official-40-results.json",
+        evals_dir / "checkout-guardrails-40-results.json",
+        evals_dir / "verified-live-results.json",
+        evals_dir / "results.json",
     ]
     for path in candidates:
         if path.is_file():
@@ -187,6 +194,7 @@ async def get_benchmarks() -> dict[str, Any]:
                 if isinstance(data, dict):
                     return {"available": True, **data}
                 return {"available": True, "results": data}
-            except Exception as exc:
-                return {"available": False, "error": str(exc)}
+            except Exception:
+                logger.exception("Failed to read benchmark file %s", path.name)
+                return {"available": False, "error": "Unable to read benchmark results."}
     return {"available": False}

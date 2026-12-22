@@ -6,11 +6,16 @@ from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.main import app
+from app.auth import routes as auth_routes
+from app.auth.security import decode_access_token
+from app.config import Settings
 from app.db import session as db_session
+from app.db.models import Base
 from app.seed import seed_database
 
 
@@ -42,6 +47,53 @@ async def signup(client: AsyncClient, email: str, name: str = "Test User") -> di
 
 def auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def test_production_startup_requires_an_explicit_strong_secret():
+    for secret in ("", "short", "dev-secret-change-in-production-32-bytes"):
+        with pytest.raises(RuntimeError, match="Production requires"):
+            Settings(_env_file=None, app_env="production", jwt_secret=secret).validate_startup()
+    Settings(_env_file=None, app_env="production", jwt_secret="test-only-" * 5).validate_startup()
+
+
+@pytest.mark.asyncio
+async def test_legacy_checkout_schema_is_upgraded_idempotently(tmp_path, monkeypatch):
+    engine = create_async_engine(URL.create("sqlite+aiosqlite", database=str(tmp_path / "legacy.db")))
+    additions = {
+        "users": "cart_restrictions",
+        "chat_conversations": "checkout_offer",
+        "confirmation_tokens": "checkout_policy",
+    }
+    monkeypatch.setattr(db_session, "engine", engine)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for table, column in additions.items():
+                await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+        await db_session.init_db()
+        await db_session.init_db()
+        async with engine.connect() as conn:
+            for table, column in additions.items():
+                columns = await conn.run_sync(lambda c: inspect(c).get_columns(table))
+                assert column in {item["name"] for item in columns}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_production_eval_token_is_opt_in_and_short_lived(client, monkeypatch):
+    settings = Settings(_env_file=None, app_env="production", enable_eval_tokens=None,
+                        eval_token_expire_minutes=15)
+    monkeypatch.setattr(auth_routes, "get_settings", lambda: settings)
+    profile = {"diet": "veg", "allergens": [], "city": "Pune", "budget": 400}
+    denied = await client.post("/api/eval/token", json=profile)
+    assert denied.status_code == 404
+    settings.enable_eval_tokens = True
+    issued = await client.post("/api/eval/token", json=profile)
+    assert issued.status_code == 200
+    claims = decode_access_token(issued.json()["token"])
+    assert claims["exp"] - claims["iat"] == 15 * 60
+    assert (await client.get("/api/auth/me", headers=auth(issued.json()["token"]))).status_code == 200
 
 
 @pytest.mark.asyncio

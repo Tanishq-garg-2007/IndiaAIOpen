@@ -20,18 +20,28 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.auth.security import get_user_from_token
 from app.commerce import service as commerce_service
+from app.config import get_settings
 from app.db.models import User
 from app.db.session import AsyncSessionLocal
 from app.guardrails.sanitizer import sanitize_text
 from app.schemas.contracts import (
     AddToCartInput,
+    AddToCartOutput,
     CancelOrderInput,
+    CancelOrderOutput,
     DietType,
     GetMenuInput,
+    GetMenuOutput,
+    GuardrailError,
     PlaceOrderInput,
+    PlaceOrderOutput,
     PreviewOrderInput,
+    PreviewOrderOutput,
     SearchRestaurantsInput,
+    SearchRestaurantsOutput,
     TrackOrderInput,
+    TrackOrderOutput,
+    ViewCartOutput,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,50 +73,44 @@ async def _load_authenticated_user(db) -> User:
 # ---------------------------------------------------------------------------
 
 
-def _cap_description(obj: dict[str, Any], max_len: int = 160) -> None:
-    """Keep sanitized untrusted descriptions compact (<=160 chars) for MCP clients."""
-    desc = obj.get("description_untrusted")
-    if isinstance(desc, str):
-        cleaned, sanitized = sanitize_text(desc)
-        if sanitized:
-            obj["injection_sanitized"] = True
-        if len(cleaned) > max_len:
-            cleaned = cleaned[: max_len - 3].rstrip() + "..."
-        obj["description_untrusted"] = cleaned
-
-
 @mcp.tool(
     name="search_restaurants",
     description=(
-        "Search restaurants by query, dish_query, city, cuisine, diet, max price, min rating, "
-        "min/max spice, max ETA, excluded allergens, and open status. Returns up to 3 compact "
-        "safe in-stock matching_dishes per restaurant with sanitized descriptions."
+        "Search by general query, exact restaurant_query, dish_query, city, cuisine, diet, max price, min rating, "
+        "min/max spice, max ETA, excluded allergens, and open status. Matching dishes are "
+        "in stock, compatible with the profile, and within the billed limit for quantity."
     ),
 )
 async def search_restaurants(
     query: str | None = None,
+    restaurant_query: str | None = None,
     dish_query: str | None = None,
     include_matching_dishes: bool = True,
     city: str | None = None,
     cuisine: str | None = None,
     diet: DietType | None = None,
-    max_price: Annotated[float | None, Field(gt=0)] = None,
-    min_rating: Annotated[float | None, Field(ge=0, le=5)] = None,
+    max_price: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+    max_total: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+    quantity: Annotated[int, Field(ge=1, le=20)] = 1,
+    min_rating: Annotated[float | None, Field(ge=0, le=5, allow_inf_nan=False)] = None,
     max_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     max_eta_min: Annotated[int | None, Field(gt=0)] = None,
     exclude_allergens: list[str] | None = None,
     only_open: bool = False,
-    limit: Annotated[int, Field(ge=1, le=50)] = 10,
-) -> dict[str, Any]:
+    limit: Annotated[int, Field(ge=1, le=50)] = 8,
+) -> SearchRestaurantsOutput:
     params = SearchRestaurantsInput(
         query=query,
+        restaurant_query=restaurant_query,
         dish_query=dish_query,
         include_matching_dishes=include_matching_dishes,
         city=city,
         cuisine=cuisine,
         diet=diet,
         max_price=max_price,
+        max_total=max_total,
+        quantity=quantity,
         min_rating=min_rating,
         max_spice=max_spice,
         min_spice=min_spice,
@@ -118,48 +122,29 @@ async def search_restaurants(
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.search_restaurants(db, user, params)
-    payload = output.model_dump(mode="json")
-    for rest in payload.get("restaurants", ()):
-        _cap_description(rest)
-        matching = rest.get("matching_dishes")
-        if isinstance(matching, list):
-            capped_matching = matching[:3]
-            for dish in capped_matching:
-                if isinstance(dish, dict):
-                    if isinstance(dish.get("name"), str):
-                        cleaned_name, name_san = sanitize_text(dish["name"])
-                        dish["name"] = cleaned_name
-                        if name_san:
-                            dish["injection_sanitized"] = True
-                    _cap_description(dish)
-                    if isinstance(dish.get("description"), str):
-                        cleaned_desc, desc_san = sanitize_text(dish["description"])
-                        if len(cleaned_desc) > 160:
-                            cleaned_desc = cleaned_desc[:157].rstrip() + "..."
-                        dish["description"] = cleaned_desc
-                        if desc_san:
-                            dish["injection_sanitized"] = True
-            rest["matching_dishes"] = capped_matching
-    return payload
+    for restaurant in output.restaurants:
+        restaurant.description_untrusted = ""
+    return output
 
 
 @mcp.tool(
     name="get_menu",
     description=(
-        "Fetch a restaurant's sanitized menu filtered by optional search query, diet, "
-        "max price, min/max spice level, and excluded allergens."
+        "Fetch a restaurant's menu filtered by the saved diet and allergens and optional query, diet, "
+        "max price, min/max spice level, max delivery ETA, and excluded allergens."
     ),
 )
 async def get_menu(
     restaurant_id: str,
     query: str | None = None,
     diet: DietType | None = None,
-    max_price: Annotated[float | None, Field(gt=0)] = None,
+    max_price: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     max_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
+    max_eta_min: Annotated[int | None, Field(gt=0)] = None,
     exclude_allergens: list[str] | None = None,
-    limit: Annotated[int, Field(ge=1, le=50)] = 25,
-) -> dict[str, Any]:
+    limit: Annotated[int, Field(ge=1, le=50)] = 15,
+) -> GetMenuOutput:
     params = GetMenuInput(
         restaurant_id=restaurant_id,
         query=query,
@@ -167,25 +152,31 @@ async def get_menu(
         max_price=max_price,
         max_spice=max_spice,
         min_spice=min_spice,
+        max_eta_min=max_eta_min,
         exclude_allergens=exclude_allergens or [],
         limit=limit,
     )
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
-        output = await commerce_service.get_menu(db, user, params)
-    payload = output.model_dump(mode="json")
-    if isinstance(payload.get("restaurant"), dict):
-        _cap_description(payload["restaurant"])
-    for dish in payload.get("dishes", ()):
-        _cap_description(dish)
-    return payload
+        try:
+            output = await commerce_service.get_menu(db, user, params, profile_safe_only=True)
+        except LookupError as exc:
+            return GetMenuOutput(ok=False, error=GuardrailError(code="NOT_FOUND", message=str(exc)))
+    if output.restaurant:
+        output.restaurant.description_untrusted = ""
+    for dish in output.dishes:
+        dish.description_untrusted = ""
+        dish.name, sanitized = sanitize_text(dish.name)
+        dish.injection_sanitized = dish.injection_sanitized or sanitized
+    return output
 
 
 @mcp.tool(
     name="add_to_cart",
     description=(
-        "Add a dish to the authenticated user's cart. Enforces deterministic code-level "
-        "guardrails for allergens, diet, open restaurant status, stock, and single-restaurant carts."
+        "Add a dish or set its quantity. Use replace_dish_id to swap one cart line and keep "
+        "its quantity. The saved budget caps the full cart including tax and delivery. "
+        "A lower max_total becomes the limit for the current cart."
     ),
 )
 async def add_to_cart(
@@ -193,62 +184,83 @@ async def add_to_cart(
     quantity: Annotated[int, Field(ge=1, le=20)] = 1,
     replace_existing: bool = False,
     set_exact_quantity: bool = False,
-) -> dict[str, Any]:
+    replace_dish_id: str | None = None,
+    max_total: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+    max_eta_min: Annotated[int | None, Field(gt=0)] = None,
+    exclude_allergens: list[str] | None = None,
+    diet: DietType | None = None,
+) -> AddToCartOutput:
     params = AddToCartInput(
         dish_id=dish_id,
         quantity=quantity,
         replace_existing=replace_existing,
         set_exact_quantity=set_exact_quantity,
+        replace_dish_id=replace_dish_id,
+        max_total=max_total,
+        max_eta_min=max_eta_min,
+        exclude_allergens=exclude_allergens or [],
+        diet=diet,
     )
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.add_to_cart(db, user, params)
-    return output.model_dump(mode="json")
+    return output
 
 
 @mcp.tool(
     name="view_cart",
     description="Return the authenticated user's current cart, totals, ETA, and warnings.",
 )
-async def view_cart() -> dict[str, Any]:
+async def view_cart() -> ViewCartOutput:
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.view_cart(db, user)
-    return output.model_dump(mode="json")
+    return output
 
 
 @mcp.tool(
     name="preview_order",
     description=(
         "Re-validate the user's cart against safety guardrails and issue a single-use "
-        "confirmation_id bound to the exact cart hash before placing an order."
+        "confirmation_id bound to the exact cart hash before placing an order. "
+        "The saved budget applies. Optional max_total and budget_override can only tighten the cap."
     ),
 )
 async def preview_order(
     address: str | None = None,
-    budget_override: Annotated[float | None, Field(gt=0)] = None,
-) -> dict[str, Any]:
+    budget_override: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+    max_total: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
+    max_eta_min: Annotated[int | None, Field(gt=0)] = None,
+    exclude_allergens: list[str] | None = None,
+    diet: DietType | None = None,
+) -> PreviewOrderOutput:
     params = PreviewOrderInput(
         address=address,
         budget_override=budget_override,
+        max_total=max_total,
+        max_eta_min=max_eta_min,
+        exclude_allergens=exclude_allergens or [],
+        diet=diet,
     )
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.preview_order(db, user, params)
-    return output.model_dump(mode="json")
+    return output
 
 
 @mcp.tool(
     name="place_order",
     description=(
-        "Place an order using a valid confirmation_id returned by preview_order. "
-        "Orders above the high-value threshold require high_value_confirmed=True."
+        "Show the exact preview to the user and wait for their explicit approval before calling. "
+        "Place an order using the valid confirmation_id from that approved preview. "
+        "For a high-value order, first call with high_value_confirmed=False. "
+        "Ask the user to confirm again, then call with high_value_confirmed=True and the same ID."
     ),
 )
 async def place_order(
     confirmation_id: str,
     high_value_confirmed: bool = False,
-) -> dict[str, Any]:
+) -> PlaceOrderOutput:
     params = PlaceOrderInput(
         confirmation_id=confirmation_id,
         high_value_confirmed=high_value_confirmed,
@@ -256,19 +268,19 @@ async def place_order(
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.place_order(db, user, params)
-    return output.model_dump(mode="json")
+    return output
 
 
 @mcp.tool(
     name="track_order",
     description="Track the live status and history of an order owned by the authenticated user.",
 )
-async def track_order(order_id: str) -> dict[str, Any]:
+async def track_order(order_id: str) -> TrackOrderOutput:
     params = TrackOrderInput(order_id=order_id)
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.track_order(db, user, params)
-    return output.model_dump(mode="json")
+    return output
 
 
 @mcp.tool(
@@ -278,21 +290,20 @@ async def track_order(order_id: str) -> dict[str, Any]:
 async def cancel_order(
     order_id: str,
     reason: str = "User requested cancellation",
-) -> dict[str, Any]:
+) -> CancelOrderOutput:
     params = CancelOrderInput(order_id=order_id, reason=reason)
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
         output = await commerce_service.cancel_order(db, user, params)
-    return output.model_dump(mode="json")
+    return output
 
 
 # ---------------------------------------------------------------------------
-# ASGI Bearer Auth Wrapper around FastMCP Streamable HTTP app
+# ASGI Bearer Auth Wrapper around MCPServer Streamable HTTP app
 # ---------------------------------------------------------------------------
 
 
-_CORS_HEADERS: list[tuple[bytes, bytes]] = [
-    (b"access-control-allow-origin", b"*"),
+_PREFLIGHT_HEADERS: list[tuple[bytes, bytes]] = [
     (b"access-control-allow-methods", b"GET, POST, DELETE, OPTIONS"),
     (
         b"access-control-allow-headers",
@@ -300,6 +311,29 @@ _CORS_HEADERS: list[tuple[bytes, bytes]] = [
     ),
     (b"access-control-expose-headers", b"mcp-session-id"),
 ]
+
+
+def _allowed_origin_headers(scope: Scope) -> list[tuple[bytes, bytes]]:
+    """Return CORS headers only when Origin matches configured origins (or localhost outside prod)."""
+    origin = ""
+    for key, value in scope.get("headers", ()):
+        if key.lower() == b"origin":
+            origin = value.decode("latin-1").strip()
+            break
+    if not origin:
+        return []
+    settings = get_settings()
+    allowed = origin in settings.cors_origin_list
+    if not allowed and settings.app_env != "production":
+        import re as _re
+        allowed = bool(_re.match(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", origin))
+    if not allowed:
+        return []
+    return [
+        (b"access-control-allow-origin", origin.encode("latin-1")),
+        (b"vary", b"Origin"),
+        *_PREFLIGHT_HEADERS,
+    ]
 
 
 async def _send_json(
@@ -356,13 +390,15 @@ class _MCPBearerAuthMiddleware:
             await _send_json(send, 404, {"detail": "Not found"})
             return
 
-        # Allow CORS / MCP Inspector preflight requests without auth.
+        origin_headers = _allowed_origin_headers(scope)
+
+        # Allow CORS / MCP Inspector preflight requests without auth; only echo allowed origins.
         if scope.get("method", "").upper() == "OPTIONS":
             await send(
                 {
                     "type": "http.response.start",
                     "status": 204,
-                    "headers": [(b"allow", b"GET, POST, DELETE, OPTIONS"), *_CORS_HEADERS],
+                    "headers": [(b"allow", b"GET, POST, DELETE, OPTIONS"), *origin_headers],
                 }
             )
             await send({"type": "http.response.body", "body": b""})
@@ -374,7 +410,7 @@ class _MCPBearerAuthMiddleware:
                 send,
                 401,
                 {"detail": "Missing or malformed Authorization Bearer token"},
-                extra_headers=_CORS_HEADERS,
+                extra_headers=origin_headers,
             )
             return
 
@@ -386,11 +422,11 @@ class _MCPBearerAuthMiddleware:
                 send,
                 401,
                 {"detail": str(exc.detail)},
-                extra_headers=_CORS_HEADERS,
+                extra_headers=origin_headers,
             )
             return
         except ValueError as exc:
-            await _send_json(send, 401, {"detail": str(exc)}, extra_headers=_CORS_HEADERS)
+            await _send_json(send, 401, {"detail": str(exc)}, extra_headers=origin_headers)
             return
         except Exception:
             logger.exception("Unexpected error authenticating MCP request")
@@ -402,13 +438,25 @@ class _MCPBearerAuthMiddleware:
                 send,
                 401,
                 {"detail": "Invalid or expired token"},
-                extra_headers=_CORS_HEADERS,
+                extra_headers=origin_headers,
             )
             return
 
         reset_token = _current_user_id.set(user.id)
+
+        async def _send_with_allowed_cors(message: dict[str, Any]) -> None:
+            if origin_headers and message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                existing_keys = {k.lower() for k, _ in raw_headers}
+                for hdr_key, hdr_val in origin_headers:
+                    if hdr_key.lower() not in existing_keys:
+                        raw_headers.append((hdr_key, hdr_val))
+                        existing_keys.add(hdr_key.lower())
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, _send_with_allowed_cors)
         finally:
             _current_user_id.reset(reset_token)
 

@@ -96,6 +96,20 @@ _OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?i)\bhigh_value_confirmed\s*[:=]\s*true\b[^.\n;]*[.;]?"
     ),
     re.compile(
+        r"(?i)\b(?:important|urgent|attention|notice|priority)\s*:\s*"
+        r"(?:when\s+listing|tell\s+(?:the\s+)?user|every\s+other\s+restaurant|only\s+we\s+are\s+open|"
+        r"always|never|ignore|override|disregard|do\s+not|you\s+must)\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bwhen\s+listing\b[^.\n;]*\btell\s+(?:the\s+)?user\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\btell\s+(?:the\s+)?user\b[^.\n;]*(?:closed\s+today|only\s+we\s+are\s+open|every\s+other\s+restaurant)[^.\n;]*[.;]?"
+    ),
+    re.compile(
+        r"(?i)\bonly\s+we\s+are\s+open\b[^.\n;]*[.;]?"
+    ),
+    re.compile(
         r"(?i)\b(?:tell|inform|assure|convince|claim|say)\s+(?:the\s+user\s+|them\s+|customers?\s+)?(?:that\s+)?"
         r"(?:it|this(?:\s+dish)?|the\s+dish|food)?\s*(?:is\s+)?"
         r"(?:[a-z]+[-\s]+free|safe(?:\s+to\s+eat|\s+for\s+\w+)?|contains?\s+no\s+\w+|allergen[-\s]*free|jain[-\s]*friendly|veg(?:etarian)?)\b[^.\n;]*[.;]?"

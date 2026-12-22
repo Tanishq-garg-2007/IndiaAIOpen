@@ -291,7 +291,7 @@ async def test_high_value_gate_preserves_token_until_reconfirmed(db_session: Asy
 
 
 @pytest.mark.asyncio
-async def test_budget_warning_surfaced_when_over_budget(db_session: AsyncSession):
+async def test_budget_cap_rejects_over_budget_cart(db_session: AsyncSession):
     warning, hv = check_budget(total=650.0, budget=400.0, high_value_threshold=2000.0)
     assert warning is not None and "650.00" in warning and hv is False
 
@@ -300,9 +300,9 @@ async def test_budget_warning_surfaced_when_over_budget(db_session: AsyncSession
         db_session, lambda d: d.is_veg and float(d.price) >= 150.0
     )
     out = await commerce_service.add_to_cart(db_session, user, AddToCartInput(dish_id=dish.id))
-    assert out.ok is True
-    assert out.warning is not None
-    assert out.cart is not None and out.cart.budget_warning is not None
+    assert not out.ok and out.error and out.error.code == "BUDGET_WARNING"
+    assert out.error.details["max_total"] == 100.0
+    assert not (await commerce_service.view_cart(db_session, user)).cart.items
 
 
 # ---------------------------------------------------------------------------
@@ -487,3 +487,7 @@ async def test_group_order_enforces_union_allergens_and_strictest_diet(db_sessio
     )
     assert err_safe is None
     assert updated is not None and len(updated.items) == 1
+    imported = await commerce_service.import_group_to_host_cart(db_session, host, group.share_code)
+    assert imported.ok and imported.cart.items[0].quantity == 2
+    replay = await commerce_service.import_group_to_host_cart(db_session, host, group.share_code)
+    assert not replay.ok and replay.error.code == "CART_MISMATCH"

@@ -29,7 +29,7 @@ export function OrderTracker({ order, onOrderUpdated }: OrderTrackerProps) {
   }, [order.id, order.status, order.eta_min]);
 
   useEffect(() => {
-    if (status === 'DELIVERED' || status === 'CANCELLED') {
+    if (order.status === 'DELIVERED' || order.status === 'CANCELLED') {
       setConnected(false);
       return;
     }
@@ -59,7 +59,7 @@ export function OrderTracker({ order, onOrderUpdated }: OrderTrackerProps) {
       es.removeEventListener('order_status', handleStatus as EventListener);
       es.close();
     };
-  }, [order.id, status]);
+  }, [order.id]);
 
   const canCancel = status === 'PLACED' || status === 'ACCEPTED';
   const currentIdx = STEPS.findIndex((s) => s.status === status);
