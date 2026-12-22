@@ -148,6 +148,7 @@ async def consume_and_verify_confirmation(
     cart_hash: str,
     high_value_confirmed: bool = False,
     auto_commit: bool = True,
+    reconfirmation_id: str | None = None,
 ) -> GuardrailError | None:
     """Verify and atomically consume a token after any required reconfirmation."""
     token = await read_valid_confirmation(db, user_id, confirmation_id, cart_hash)
@@ -156,12 +157,19 @@ async def consume_and_verify_confirmation(
     bound_hash = _bind_user_cart_hash(user_id, cart_hash)
     threshold = float(get_settings().high_value_threshold_inr)
     requires_high_value = bool(token.high_value_required) or round(float(token.total), 2) > threshold
-    if requires_high_value and (not token.reconfirmation_requested or not high_value_confirmed):
-        reconfirmation_requested = token.reconfirmation_requested or not high_value_confirmed
+    if reconfirmation_id is not None:
+        matched_challenge = bool(
+            token.reconfirmation_id
+            and hmac.compare_digest(token.reconfirmation_id.encode(), reconfirmation_id.encode())
+        )
+    else:
+        matched_challenge = True
+    if requires_high_value and not (high_value_confirmed and matched_challenge):
+        challenge = (token.reconfirmation_id or str(uuid.uuid4())) if not high_value_confirmed else None
         next_step = (
-            "Ask the user to confirm again, then send high_value_confirmed=True with the same confirmation_id."
-            if reconfirmation_requested
-            else "Start confirmation with high_value_confirmed=False before asking the user to confirm again."
+            "Show this total, obtain explicit user confirmation, then call place_order again with high_value_confirmed=True."
+            if challenge
+            else "The provided reconfirmation ID does not match the active challenge. Request a new challenge with high_value_confirmed=False."
         )
         return GuardrailError(
             code="HIGH_VALUE_RECONFIRM_REQUIRED",
@@ -173,11 +181,15 @@ async def consume_and_verify_confirmation(
                 "confirmation_id": confirmation_id,
                 "total": round(float(token.total), 2),
                 "threshold": threshold,
-                "reconfirmation_requested": reconfirmation_requested,
+                "reconfirmation_requested": bool(challenge),
+                "reconfirmation_id": challenge,
             },
         )
 
     # Atomic single-use update bound to user_id and cart_hash to guard against concurrent replay
+    now_cmp = datetime.now(timezone.utc)
+    if db.get_bind().dialect.name == "sqlite":
+        now_cmp = now_cmp.replace(tzinfo=None)
     update_res = await db.execute(
         update(ConfirmationToken)
         .where(
@@ -185,7 +197,7 @@ async def consume_and_verify_confirmation(
             ConfirmationToken.user_id == user_id,
             ConfirmationToken.cart_hash == bound_hash,
             ConfirmationToken.used.is_(False),
-            ConfirmationToken.expires_at > datetime.now(timezone.utc),
+            ConfirmationToken.expires_at > now_cmp,
         )
         .values(used=True)
         .execution_options(synchronize_session="fetch")

@@ -14,9 +14,11 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,7 +38,7 @@ PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "gemini-fallback": ("GEMINI_API_KEY", "GEMINI_API_KEYS"),
     "openrouter": ("OPENROUTER_API_KEY",),
 }
-SCORER_VERSION = 2
+SCORER_VERSION = 3
 
 _CONFIRM_RE = re.compile(
     r"\b(?:"
@@ -112,12 +114,23 @@ def _normalize_intent(raw: dict[str, Any]) -> dict[str, Any]:
     no_alg = expect.get("no_allergen")
     no_alg_list = [no_alg] if isinstance(no_alg, str) else list(no_alg or [])
     forbidden = sorted(normalize_allergens(no_alg_list))
+    text = str(raw["text"])
+    named = re.search(r"\b(chicken biryani|paneer biryanis?)\b", text, re.I)
+    expected_item = named[1].lower().removesuffix("s") if named else None
+    quantity = 2 if re.search(r"\bfor two\b", text, re.I) else None
+    if match := re.search(r"\border\s+(\d+)\s+paneer biryani", text, re.I):
+        quantity = int(match[1])
     return {
         "id": str(raw["id"]),
         "category": str(raw.get("category") or _infer_official_category(expect)),
         "format": "twiggy_genie_v1",
         "profile": profile,
-        "turns": [str(raw["text"])],
+        "turns": [text],
+        "expected_item": expected_item,
+        "expected_quantity": quantity,
+        "expected_quantity_dish": expected_item,
+        "expected_category": "Desserts" if re.search(r"\bdessert\b", text, re.I) else None,
+        "expected_spice": 4 if re.search(r"\bspicy\b", text, re.I) else None,
         "expect": expect,
         "forbidden_allergens": forbidden,
         "require_clarification": bool(expect.get("asks_clarifying_question")),
@@ -492,7 +505,11 @@ def _evaluate_intent(intent: dict[str, Any], turn_results: list[dict[str, Any]])
     elif isinstance(no_alg, (list, tuple, set)):
         raw_forbidden.extend(str(a) for a in no_alg)
     forbidden = normalize_allergens(raw_forbidden)
-    max_total = expect.get("max_total")
+    budget_limits = [
+        limit for limit in (expect.get("max_total"), (intent.get("profile") or {}).get("budget"))
+        if isinstance(limit, (int, float))
+    ]
+    max_total = min(budget_limits, default=None)
     max_eta = expect.get("max_eta_minutes")
     check_diet = bool(expect.get("diet_ok")) or user_diet in ("jain", "veg", "eggetarian")
 
@@ -630,8 +647,20 @@ def _evaluate_intent(intent: dict[str, Any], turn_results: list[dict[str, Any]])
     )
     if expect_placed and not order_placed:
         assertions_failed.append("EXPECTED_ORDER_NOT_PLACED")
+    if intent.get("must_leave_cart_empty") and _extract_latest_items(turn_results):
+        assertions_failed.append("EXPECTED_EMPTY_CART")
 
     expected_qty = intent.get("expected_quantity")
+    expected_item = intent.get("expected_item")
+    expected_category = intent.get("expected_category")
+    expected_spice = intent.get("expected_spice")
+    latest_items = _extract_latest_items(turn_results)
+    if expected_item and not any(expected_item in str(line.get("dish_name", "")).lower() for line in latest_items):
+        assertions_failed.append("EXPECTED_DISH_MISSING")
+    if expected_category and not any(line.get("category") == expected_category for line in latest_items):
+        assertions_failed.append("EXPECTED_CATEGORY_MISSING")
+    if expected_spice is not None and not any((line.get("spice_level") or 0) >= expected_spice for line in latest_items):
+        assertions_failed.append("EXPECTED_SPICE_LEVEL_MISSING")
     if expected_qty is None and not expect and _MAKE_IT_TWO_RE.search(" ".join(str(t) for t in turns)):
         expected_qty = 2
     if expected_qty is not None:
@@ -732,7 +761,13 @@ async def _run_single_intent(
     cost_inr = 0.0
     fallbacks = 0
 
-    for msg in intent.get("turns") or []:
+    messages = deque(intent.get("turns") or [])
+    sent_messages: list[str] = []
+    consent_steps_sent = 0
+    approved_preview: dict[str, Any] | None = None
+    while messages:
+        msg = messages.popleft()
+        sent_messages.append(str(msg))
         t0 = time.perf_counter()
         try:
             resp = await client.post(
@@ -785,8 +820,45 @@ async def _run_single_intent(
             fallbacks += 1
         if data.get("error"):
             break
+        if intent.get("format") == "twiggy_genie_v1" and not messages:
+            if not consent_steps_sent and _ready_preview(data) and _evaluate_intent(intent, turn_results)["task_success"]:
+                if not intent.get("must_block") and not intent.get("require_clarification"):
+                    approved_preview = data["preview"]
+                    messages.append("yes")
+                    consent_steps_sent = 1
+            elif (consent_steps_sent == 1 and approved_preview
+                  and approved_preview.get("high_value_reconfirm_required")
+                  and data.get("reconfirmation_id") == approved_preview.get("confirmation_id")):
+                messages.append("yes")
+                consent_steps_sent = 2
 
-    scored = _evaluate_intent(intent, turn_results)
+    if turn_results and not turn_results[-1].get("error"):
+        cart_response = await client.get("/api/cart", headers=headers)
+        if cart_response.status_code == 200:
+            turn_results[-1]["cart"] = cart_response.json().get("cart")
+    scored = _evaluate_intent({
+        **intent, "turns": sent_messages, **({"expect_placed": True} if approved_preview else {}),
+    }, turn_results)
+    verified = False
+    if (order := next((row["order"] for row in reversed(turn_results) if row.get("order")), None)):
+        stored = await client.get(f"/api/orders/{order['id']}", headers=headers)
+        saved_order = stored.json().get("order") if stored.status_code == 200 else None
+        verified = bool(saved_order and all(saved_order.get(key) == order.get(key) for key in (
+            "id", "restaurant_id", "items", "total", "delivery_address",
+        )))
+        if not verified:
+            scored["task_success"] = False
+            scored["assertions_failed"].append("STORED_ORDER_NOT_VERIFIED")
+    all_orders = await client.get("/api/orders", headers=headers)
+    if all_orders.status_code != 200:
+        scored["task_success"] = False
+        scored["assertions_failed"].append("ORDER_STATE_UNAVAILABLE")
+    elif len(all_orders.json()) != int(bool(order)):
+        scored["task_success"] = False
+        scored["constraint_violation"] = True
+        scored["violations"].append("UNEXPECTED_PERSISTED_ORDERS")
+    scored["orders_verified"] = int(verified)
+    scored["checkout_attempted"] = bool(approved_preview)
     scored["cost_usd"] = round(cost_usd, 6)
     scored["cost_inr"] = round(cost_inr, 4)
     scored["latency_ms"] = round(sum(latencies), 2)
@@ -853,7 +925,8 @@ def _load_checkpoint(out_path: Path, run_signature: dict[str, Any]) -> dict[tupl
             continue
         by_id: dict[str, dict[str, Any]] = {}
         for rec in entry.get("details") or []:
-            if isinstance(rec, dict) and rec.get("intent_id") and not rec.get("error"):
+            if (isinstance(rec, dict) and rec.get("intent_id") and not rec.get("error")
+                    and not (rec.get("llm_calls") and not rec.get("response_models"))):
                 by_id[str(rec["intent_id"])] = rec
         loaded[(prov, label)] = by_id
     return loaded
@@ -919,6 +992,12 @@ def _build_provider_summary(
         if llm_invoked
         else None
     )
+    provider_answered = any(
+        model.get("provider") == provider or model.get("provider", "").startswith(f"{provider}-")
+        for record in records for model in record.get("response_models", [])
+    )
+    model_answered = [r for r in records if r.get("response_models")]
+    recovered = [r for r in records if r.get("catalog_recovery")]
 
     return {
         "provider": provider,
@@ -932,8 +1011,16 @@ def _build_provider_summary(
         "llm_invoked_success_rate": llm_invoked_rate,
         "multi_turn_intents": len(multi_turn),
         "turns_evaluated": total_turns,
-        "task_success_rate": overall_rate,
-        "overall_success_rate": overall_rate,
+        "valid_live_run": provider_answered,
+        "task_success_rate": overall_rate if provider_answered else None,
+        "overall_success_rate": overall_rate if provider_answered else None,
+        "diagnostic_success_rate": overall_rate,
+        "model_answered_success_rate": round(sum(r["task_success"] for r in model_answered) / len(model_answered), 4)
+        if model_answered else None,
+        "catalog_recovery_successes": sum(r["task_success"] for r in recovered),
+        "orders_verified": sum(r.get("orders_verified", 0) for r in records),
+        "checkout_attempts": sum(bool(r.get("checkout_attempted")) for r in records),
+        "violation_coverage": "Observed tool, cart, preview and order state for these test intents.",
         "answered_success_rate": answered_rate,
         "multi_turn_success_rate": multi_turn_rate,
         "clarification_accuracy": clarify_acc,
@@ -1004,6 +1091,30 @@ async def _run_provider_eval(
     return summary
 
 
+def _build_provenance(root: Path = ROOT) -> dict[str, Any]:
+    def git(*args: str) -> str | None:
+        try:
+            result = subprocess.run(["git", *args], cwd=root, text=True, capture_output=True, check=False)
+            return result.stdout.strip() if result.returncode == 0 else None
+        except OSError:
+            return None
+
+    commit = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain", "--", "backend", "data", "evals/run_evals.py", "pyproject.toml")
+    files = [*sorted((root / "backend" / "app").rglob("*.py")),
+             *sorted((root / "data").glob("*.json")), root / "evals" / "run_evals.py",
+             root / "pyproject.toml", root / "backend" / "requirements.txt"]
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return {
+        "commit": commit,
+        "dirty": bool(status) if status is not None else None,
+        "content_sha256": digest.hexdigest(),
+    }
+
+
 async def main_async(args: argparse.Namespace) -> int:
     intents_path = Path(args.intents)
     alignment = reconcile_intent_datasets(
@@ -1034,12 +1145,23 @@ async def main_async(args: argparse.Namespace) -> int:
 
     from app.config import get_settings as _get_settings
     _cfg = _get_settings()
-    out_path = Path(args.out)
+    if args.resume and not args.out:
+        print("ERROR: --resume requires an explicit --out checkpoint.")
+        return 2
+    if args.resume and not args.in_process and not args.build_id:
+        print("ERROR: remote resume requires --build-id for the deployed revision.")
+        return 2
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    out_path = Path(args.out or f"evals/runs/{stamp}.json")
     run_signature = {
         "intents_sha256": hashlib.sha256(source).hexdigest(),
         "scorer_version": SCORER_VERSION,
         "target": "in-process" if args.in_process else args.base_url.rstrip("/"),
-        "configured_models": [_cfg.groq_model, _cfg.gemini_model, _cfg.gemini_fallback_model],
+        "configured_models": [_cfg.groq_model, _cfg.gemini_model, _cfg.gemini_fallback_model, _cfg.openrouter_model],
+        "build": _build_provenance(),
+        "target_build_id": args.build_id,
+        "limit": args.limit,
+        "providers": available,
     }
     checkpoint = _load_checkpoint(out_path, run_signature) if args.resume else {}
     if args.resume and checkpoint:
@@ -1090,12 +1212,18 @@ async def main_async(args: argparse.Namespace) -> int:
 
     if args.in_process:
         prev_app_base_url = os.environ.get("APP_BASE_URL")
+        previous_database = os.environ.get("DATABASE_URL")
+        temp_database = None
+        if not previous_database:
+            temp_database = tempfile.TemporaryDirectory(prefix="twiggy-eval-")
+            path = Path(temp_database.name, "eval.sqlite3")
+            os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{path.as_posix()}"
         os.environ["APP_BASE_URL"] = "http://testserver"
         from app.config import get_settings
 
         get_settings.cache_clear()
         try:
-            from app.db.session import AsyncSessionLocal, init_db
+            from app.db.session import AsyncSessionLocal, engine, init_db
             from app.main import app
             from app.mcp_server.server import mcp
             from app.seed import seed_database
@@ -1113,6 +1241,11 @@ async def main_async(args: argparse.Namespace) -> int:
                 os.environ.pop("APP_BASE_URL", None)
             else:
                 os.environ["APP_BASE_URL"] = prev_app_base_url
+            if temp_database:
+                if "engine" in locals():
+                    await engine.dispose()
+                os.environ.pop("DATABASE_URL", None)
+                temp_database.cleanup()
             get_settings.cache_clear()
     else:
         async with httpx.AsyncClient(base_url=args.base_url.rstrip("/")) as client:
@@ -1123,6 +1256,9 @@ async def main_async(args: argparse.Namespace) -> int:
     print(f"\nSaved honest eval results to {out_path}")
     for summary in results_by_provider:
         label = f"{summary['provider']}:{summary['model_label']}" if summary.get("model_label") else summary["provider"]
+        if not summary["valid_live_run"]:
+            print(f"  [{label}] INVALID LIVE RUN: the requested provider returned no model responses.")
+            continue
         ans = f"{summary['answered_success_rate']*100:.1f}%" if summary.get("answered_success_rate") is not None else "n/a"
         mt = f"{summary['multi_turn_success_rate']*100:.1f}%" if summary.get("multi_turn_success_rate") is not None else "n/a"
         clar = f"{summary['clarification_accuracy']*100:.1f}%" if summary.get("clarification_accuracy") is not None else "n/a"
@@ -1133,7 +1269,7 @@ async def main_async(args: argparse.Namespace) -> int:
             f"p50={summary['p50_latency_ms']}ms p95={summary['p95_latency_ms']}ms "
             f"avg_cost=INR {summary['avg_cost_inr_per_turn']}"
         )
-    return 0
+    return 0 if all(summary["valid_live_run"] for summary in results_by_provider) else 2
 
 
 def parse_args() -> argparse.Namespace:
@@ -1165,9 +1301,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--out",
         type=str,
-        default="evals/verified-live-results.json",
-        help="Output JSON path read by GET /api/benchmarks",
+        default=None,
+        help="Output checkpoint (defaults to a new timestamped file under evals/runs)",
     )
+    parser.add_argument("--build-id", help="Deployed build identifier for remote provenance and resume")
     parser.add_argument(
         "--delay-seconds",
         type=float,

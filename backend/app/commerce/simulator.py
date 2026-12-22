@@ -55,12 +55,16 @@ class OrderBroadcaster:
 
 
 broadcaster = OrderBroadcaster()
-_active_tasks: set[asyncio.Task[Any]] = set()
+_active_tasks: dict[str, asyncio.Task[Any]] = {}
+_NEXT_STATUS = dict(zip(
+    (OrderStatus.PLACED.value, *(state.value for state, _ in STATUS_PROGRESSION[:-1])),
+    STATUS_PROGRESSION,
+))
 
 
 async def _simulate_order(order_id: str, user_id: str, step_seconds: float) -> None:
     try:
-        for next_status, note in STATUS_PROGRESSION:
+        while True:
             await asyncio.sleep(max(0.05, step_seconds))
             async with AsyncSessionLocal() as db:
                 result = await db.execute(
@@ -74,6 +78,10 @@ async def _simulate_order(order_id: str, user_id: str, step_seconds: float) -> N
                 row = result.one_or_none()
                 if row is None or row.status in TERMINAL_STATUSES:
                     return
+                transition = _NEXT_STATUS.get(row.status)
+                if transition is None:
+                    return
+                next_status, note = transition
 
                 now = datetime.now(timezone.utc)
                 history = list(row.status_history or [])
@@ -114,10 +122,18 @@ async def _simulate_order(order_id: str, user_id: str, step_seconds: float) -> N
                         "status_history": history,
                     },
                 )
+                if next_status == OrderStatus.DELIVERED:
+                    return
     except asyncio.CancelledError:
         return
     except Exception:
         logger.exception("Order simulation failed for order_id=%s", order_id)
+
+
+def cancel_order_simulation(order_id: str) -> None:
+    task = _active_tasks.pop(order_id, None)
+    if task is not None and not task.done():
+        task.cancel()
 
 
 def schedule_order_simulation(
@@ -125,13 +141,34 @@ def schedule_order_simulation(
     user_id: str,
     step_seconds: float | None = None,
 ) -> asyncio.Task[Any]:
-    """Spawn background simulation advancing an order through its lifecycle."""
+    """Spawn background simulation advancing an order through its lifecycle (deduped by order_id)."""
+    existing = _active_tasks.get(order_id)
+    if existing is not None and not existing.done():
+        return existing
     delay = (
         float(step_seconds)
         if step_seconds is not None
         else float(get_settings().simulator_step_seconds)
     )
     task = asyncio.create_task(_simulate_order(order_id, user_id, delay))
-    _active_tasks.add(task)
-    task.add_done_callback(_active_tasks.discard)
+    _active_tasks[order_id] = task
+    task.add_done_callback(lambda t, oid=order_id: _active_tasks.pop(oid, None) if _active_tasks.get(oid) is t else None)
     return task
+
+
+async def resume_pending_orders() -> None:
+    async with AsyncSessionLocal() as db:
+        pending = (await db.execute(
+            select(Order.id, Order.user_id).where(Order.status.in_(_NEXT_STATUS))
+        )).all()
+    for order_id, user_id in pending:
+        schedule_order_simulation(order_id, user_id)
+
+
+async def stop_order_simulations() -> None:
+    tasks = list(_active_tasks.values())
+    _active_tasks.clear()
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

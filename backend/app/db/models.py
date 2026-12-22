@@ -59,6 +59,7 @@ class ChatConversation(Base):
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     turns: Mapped[int] = mapped_column(Integer, nullable=False)
     checkout_offer: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    safety_preferences: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class Restaurant(Base):
@@ -71,6 +72,7 @@ class Restaurant(Base):
     rating: Mapped[float] = mapped_column(Float, nullable=False, default=4.0)
     prep_time_min: Mapped[int] = mapped_column(Integer, nullable=False, default=25)
     is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    open_hours: Mapped[str | None] = mapped_column(String(64), nullable=True)
     avg_price: Mapped[float] = mapped_column(Float, nullable=False, default=350.0)
     lat: Mapped[float] = mapped_column(Float, nullable=False, default=12.9716)
     lng: Mapped[float] = mapped_column(Float, nullable=False, default=77.5946)
@@ -170,6 +172,7 @@ class ConfirmationToken(Base):
     total: Mapped[float] = mapped_column(Float, nullable=False)
     high_value_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     reconfirmation_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reconfirmation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     delivery_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
     checkout_policy: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

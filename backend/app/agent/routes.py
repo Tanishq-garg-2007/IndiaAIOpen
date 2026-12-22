@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.genie import GenieAgent
 from app.auth.security import get_current_user
+from app.auth.rate_limit import account_limit, ip_limit
 from app.db.models import TelemetryLog, User
 from app.db.session import get_db
 from app.schemas.contracts import ChatRequest
@@ -53,7 +54,10 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-@router.post("/chat/stream")
+_CHAT_LIMITS = [Depends(ip_limit("chat-ip", 180)), Depends(account_limit("chat-account", 45))]
+
+
+@router.post("/chat/stream", dependencies=_CHAT_LIMITS)
 async def chat_stream(
     body: AgentChatRequest,
     request: Request,
@@ -89,7 +93,7 @@ async def chat_stream(
     )
 
 
-@router.post("/chat")
+@router.post("/chat", dependencies=_CHAT_LIMITS)
 async def chat(
     body: AgentChatRequest,
     request: Request,
@@ -121,9 +125,11 @@ async def chat(
 
 @router.get("/telemetry/summary")
 async def telemetry_summary(
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    rows = (await db.execute(select(TelemetryLog).order_by(TelemetryLog.created_at.desc()).limit(1000))).scalars().all()
+    rows = (await db.execute(select(TelemetryLog).where(TelemetryLog.user_id == user.id)
+                            .order_by(TelemetryLog.created_at.desc()).limit(1000))).scalars().all()
     if not rows:
         return {
             "total_turns": 0,
@@ -180,7 +186,7 @@ async def telemetry_summary(
 async def get_benchmarks() -> dict[str, Any]:
     evals_dir = Path(__file__).resolve().parents[3] / "evals"
     candidates = [
-        evals_dir / "official-40-results.json",
+        evals_dir / "current-results.json",
         evals_dir / "default-groq-40-results.json",
         evals_dir / "no-match-official-40-results.json",
         evals_dir / "checkout-guardrails-40-results.json",
@@ -192,7 +198,13 @@ async def get_benchmarks() -> dict[str, Any]:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return {"available": True, **data}
+                    if path.name == "current-results.json" and (
+                        not data.get("providers") or not all(
+                            provider.get("valid_live_run") for provider in data["providers"]
+                        )
+                    ):
+                        continue
+                    return {"available": True, **data, "historical": path.name != "current-results.json"}
                 return {"available": True, "results": data}
             except Exception:
                 logger.exception("Failed to read benchmark file %s", path.name)

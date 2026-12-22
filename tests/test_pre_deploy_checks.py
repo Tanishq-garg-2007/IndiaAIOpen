@@ -17,6 +17,18 @@ from app.seed import seed_database
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_offline_catalog_recovery_cannot_be_reported_as_live_provider_success():
+    from evals import run_evals
+
+    result = run_evals._build_provider_summary("groq", "", [
+        {"task_success": True, "llm_calls": 1, "catalog_recovery": True, "response_models": []},
+    ])
+    assert not result["valid_live_run"]
+    assert result["overall_success_rate"] is None
+    assert result["diagnostic_success_rate"] == 1
+    assert result["catalog_recovery_successes"] == 1
+
+
 @pytest.fixture
 async def predeploy_client(monkeypatch: pytest.MonkeyPatch):
     """Use a disposable SQLite database inside tests; always remove it afterward."""
@@ -102,9 +114,11 @@ async def test_eval_token_accepts_explicit_null_allergens_and_budget(predeploy_c
 
 
 @pytest.mark.asyncio
-async def test_official_seed_derives_missing_dish_category_from_restaurant_cuisine(predeploy_client):
+async def test_official_seed_derives_courses_independently_of_restaurant_cuisine(predeploy_client):
     _, factory = predeploy_client
     from app.db.models import Dish, Restaurant
+    from app.seed import _catalog_course
+    assert _catalog_course("Gulab Jamun (Family)", "North Indian") == "Desserts"
 
     async with factory() as db:
         await seed_database(db, data_dir=ROOT / "data")
@@ -120,8 +134,9 @@ async def test_official_seed_derives_missing_dish_category_from_restaurant_cuisi
             if dish.id in no_category:
                 missing_source_categories.append((dish, restaurant))
         assert missing_source_categories
-        for dish, restaurant in missing_source_categories:
-            assert dish.category == restaurant.cuisine
+        gulab = [dish for dish, _ in missing_source_categories if "gulab jamun" in dish.name.casefold()]
+        assert gulab and all(dish.category == "Desserts" for dish in gulab)
+        assert all(restaurant.open_hours for _, restaurant in missing_source_categories)
 
 
 @pytest.mark.asyncio

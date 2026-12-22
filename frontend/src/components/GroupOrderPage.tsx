@@ -19,9 +19,11 @@ import {
   fetchRestaurants,
   getToken,
   joinGroupOrder,
+  removeGroupMember,
 } from '../api';
 import {
   COMMON_ALLERGENS,
+  type CartState,
   type DietType,
   type DishItem,
   type GroupOrderView,
@@ -33,9 +35,11 @@ interface GroupOrderPageProps {
   shareCode: string;
   user: UserProfile | null;
   onBackHome: () => void;
+  onSignIn: () => void;
+  onCartImported: (cart: CartState) => void;
 }
 
-export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPageProps) {
+export function GroupOrderPage({ shareCode, user, onBackHome, onSignIn, onCartImported }: GroupOrderPageProps) {
   const [group, setGroup] = useState<GroupOrderView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -47,7 +51,7 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
   const [memberDiet, setMemberDiet] = useState<DietType>('veg');
   const [memberAllergens, setMemberAllergens] = useState<string[]>([]);
   const [joining, setJoining] = useState(false);
-  const [joinedAs, setJoinedAs] = useState<string>(user?.name ?? 'guest');
+  const [memberToken, setMemberToken] = useState(() => sessionStorage.getItem(`twiggy-group-${shareCode}`) || '');
 
   // Browse safe items (requires auth token for catalog API)
   const [restaurants, setRestaurants] = useState<RestaurantSummary[]>([]);
@@ -115,8 +119,11 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
         diet: memberDiet,
         allergens: memberAllergens,
       });
-      setGroup(updated);
-      setJoinedAs(memberName.trim());
+      if (updated.member_session_token) {
+        sessionStorage.setItem(`twiggy-group-${shareCode}`, updated.member_session_token);
+        setMemberToken(updated.member_session_token);
+      }
+      setGroup((previous) => ({ ...updated, host_user_id: previous?.host_user_id ?? null }));
       setFeedback({ type: 'ok', text: `Joined as ${memberName.trim()} (${memberDiet}).` });
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to join.' });
@@ -126,12 +133,16 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
   }
 
   async function handleAddDish(dish: DishItem) {
+    if (!memberToken) {
+      setFeedback({ type: 'err', text: 'Join the group before adding items.' });
+      return;
+    }
     setAddingId(dish.id);
     setFeedback(null);
     try {
-      const res = await addGroupItem(shareCode, dish.id, 1, joinedAs || 'guest');
+      const res = await addGroupItem(shareCode, dish.id, memberToken);
       if (res.ok && res.group) {
-        setGroup(res.group);
+        setGroup((previous) => ({ ...res.group!, host_user_id: previous?.host_user_id ?? null }));
         setFeedback({ type: 'ok', text: `Added ${dish.name} to group cart.` });
       } else if (res.error) {
         setFeedback({ type: 'err', text: `${res.error.code}: ${res.error.message}` });
@@ -147,8 +158,13 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
     setCheckingOut(true);
     setFeedback(null);
     try {
-      const res = await checkoutGroupOrder(shareCode);
-      if (res.ok) {
+      let res = await checkoutGroupOrder(shareCode);
+      if (res.error?.code === 'CART_MISMATCH' && res.error.message.includes('another restaurant')
+          && window.confirm('Replace your current cart with this group order?')) {
+        res = await checkoutGroupOrder(shareCode, true);
+      }
+      if (res.ok && res.cart) {
+        onCartImported(res.cart);
         setFeedback({ type: 'ok', text: 'Imported group items into your cart! Returning home…' });
         setTimeout(() => onBackHome(), 800);
       } else if (res.error) {
@@ -250,7 +266,7 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
                 </span>
               ))
             ) : (
-              <span className="text-emerald-700">No allergens registered yet</span>
+              <span className="text-emerald-700">Group allergy restrictions are checked when adding items</span>
             )}
           </div>
           {isHost && group.items.length > 0 && (
@@ -352,19 +368,13 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
                     className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"
                   >
                     <span className="font-semibold text-stone-800">{m.name}</span>
-                    <div className="flex items-center gap-1">
-                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                        {m.diet}
-                      </span>
-                      {m.allergens?.map((a) => (
-                        <span
-                          key={a}
-                          className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700"
-                        >
-                          {a}
-                        </span>
-                      ))}
-                    </div>
+                    {isHost && m.member_id && !m.is_host && (
+                      <button type="button" className="text-red-700" onClick={() => {
+                        void removeGroupMember(shareCode, m.member_id!).then(setGroup).catch((err: Error) => {
+                          setFeedback({ type: 'err', text: err.message });
+                        });
+                      }}>Remove</button>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -423,7 +433,7 @@ export function GroupOrderPage({ shareCode, user, onBackHome }: GroupOrderPagePr
                 Sign in or create a demo profile on the main page to browse restaurants and add dishes.
                 <button
                   type="button"
-                  onClick={onBackHome}
+                  onClick={onSignIn}
                   className="ml-2 font-semibold text-orange-600 underline"
                 >
                   Go to Home

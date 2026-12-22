@@ -20,6 +20,7 @@ from app.auth.security import get_current_user
 from app.db.models import Dish, Restaurant, User
 from app.db.session import get_db
 from app.voice.sarvam_sts import MAX_SPOKEN_WORDS, SarvamSTSService, build_keyterms
+from app.auth.rate_limit import account_limit, ip_limit
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +116,10 @@ async def _get_city_keyterms(db: AsyncSession, city: str) -> list[str]:
     return build_keyterms(dynamic)
 
 
-@router.post("/stt")
+_VOICE_LIMITS = [Depends(ip_limit("voice-ip", 90)), Depends(account_limit("voice-account", 30))]
+
+
+@router.post("/stt", dependencies=_VOICE_LIMITS)
 async def speech_to_text(
     file: UploadFile = File(...),
     language_code: str = Form("hi-IN"),
@@ -142,7 +146,7 @@ async def speech_to_text(
     }
 
 
-@router.post("/tts")
+@router.post("/tts", dependencies=_VOICE_LIMITS)
 async def text_to_speech(
     body: TTSRequest,
     user: User = Depends(get_current_user),
@@ -165,7 +169,7 @@ async def text_to_speech(
     )
 
 
-@router.post("/turn")
+@router.post("/turn", dependencies=_VOICE_LIMITS)
 async def voice_turn(
     request: Request,
     file: UploadFile = File(...),
@@ -260,8 +264,10 @@ async def voice_turn(
         )
     except RuntimeError as exc:
         msg = str(exc)
-        status = 503 if "No LLM API key configured" in msg else 500
-        raise HTTPException(status_code=status, detail=msg) from exc
+        if "No LLM API key configured" in msg:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        logger.exception("Runtime error during voice turn")
+        raise HTTPException(status_code=500, detail="Internal voice processing error. Please try again.") from exc
 
     reply_text = genie_result.get("reply", "")
     audio_b64: str | None = None

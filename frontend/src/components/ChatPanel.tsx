@@ -59,8 +59,8 @@ export function ChatPanel({
   const [reconfirmationId, setReconfirmationId] = useState<string | null>(null);
   const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
   const [turnNumber, setTurnNumber] = useState(0);
-  const [turnLimit, setTurnLimit] = useState(5);
-  const limitReached = turnNumber >= turnLimit;
+  const [turnLimit, setTurnLimit] = useState(0);
+  const limitReached = turnLimit > 0 && turnNumber >= turnLimit;
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {

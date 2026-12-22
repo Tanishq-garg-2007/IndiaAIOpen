@@ -11,9 +11,10 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.commerce.helpers import _effective_dish_allergens, _is_dish_safe_for_user
+from app.commerce.helpers import _calc_bill, _effective_dish_allergens, _is_dish_safe_for_user, restaurant_is_open
 from app.db.models import Dish, Restaurant, User
 from app.guardrails.sanitizer import sanitize_text
+from app.schemas.contracts import normalize_city
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ def _weather_label(code: int, temp_c: float) -> tuple[str, list[str], str]:
 
 async def fetch_weather(city: str) -> dict[str, Any]:
     """Fetch Open-Meteo live weather for city with 10-minute in-memory TTL cache."""
-    key = city.strip().title()
+    key = normalize_city(city).strip().title()
     now = time.monotonic()
     cached = _weather_cache.get(key)
     if cached and (now - cached[0]) < WEATHER_TTL_SECONDS:
@@ -142,62 +143,60 @@ async def get_contextual_suggestions(
 ) -> dict[str, Any]:
     """Return open, diet-safe, allergen-safe dishes ranked by IST meal window & live weather."""
     window, ist_str = get_ist_meal_window()
-    weather = await fetch_weather(user.city)
+    city = normalize_city(user.city)
+    weather = await fetch_weather(city)
     tags = list(dict.fromkeys(weather.get("tags", []) + MEAL_KEYWORDS.get(window, [])))
     stmt = (
         select(Dish, Restaurant)
         .join(Restaurant, Dish.restaurant_id == Restaurant.id)
         .where(
             Restaurant.is_open.is_(True),
-            func.lower(Restaurant.city) == (user.city or "").lower(),
+            func.lower(Restaurant.city) == city.lower(),
             Dish.in_stock.is_(True),
         )
     )
     rows = (await db.execute(stmt)).all()
-    if not rows:
-        fallback_stmt = (
-            select(Dish, Restaurant)
-            .join(Restaurant, Dish.restaurant_id == Restaurant.id)
-            .where(Restaurant.is_open.is_(True), Dish.in_stock.is_(True))
-        )
-        rows = (await db.execute(fallback_stmt)).all()
-
     scored: list[tuple[float, dict[str, Any]]] = []
+    safe_over_budget: list[tuple[float, float, dict[str, Any]]] = []
     for dish, rest in rows:
-        if not _is_dish_safe_for_user(user, dish):
+        bill = _calc_bill(dish.price)[-1]
+        if not restaurant_is_open(rest) or not _is_dish_safe_for_user(user, dish):
             continue
 
-        haystack = f"{dish.name} {dish.category} {dish.description or ''} {rest.cuisine}".lower()
-        hits = sum(1 for tag in tags if tag in haystack)
-        within_budget = dish.price <= (user.budget or 500.0)
-        score = hits * 3.0 + float(dish.rating or 4.0) + (1.0 if within_budget else 0.0)
         clean_desc, sanitized = sanitize_text(dish.description or "")
-        scored.append((
-            score,
-            {
-                "dish_id": dish.id,
-                "name": dish.name,
-                "restaurant_id": rest.id,
-                "restaurant_name": rest.name,
-                "cuisine": rest.cuisine,
-                "category": dish.category,
-                "price": dish.price,
-                "is_veg": dish.is_veg,
-                "jain_friendly": dish.jain_friendly,
-                "spice_level": dish.spice_level,
-                "rating": dish.rating,
-                "prep_time_min": dish.prep_time_min,
-                "allergens": _effective_dish_allergens(dish),
-                "description_untrusted": clean_desc,
-                "injection_sanitized": sanitized,
-                "match_score": round(score, 2),
-                "context_reason": (
-                    f"Great for {window}"
-                    if weather.get("condition") in ("unknown", "pleasant")
-                    else f"{weather['condition'].title()} {window} pick"
-                ),
-            },
-        ))
+        haystack = f"{dish.name} {dish.category} {clean_desc} {rest.cuisine}".lower()
+        hits = sum(1 for tag in tags if tag in haystack)
+        score = hits * 3.0 + float(dish.rating or 4.0)
+        entry = {
+            "dish_id": dish.id,
+            "name": dish.name,
+            "restaurant_id": rest.id,
+            "restaurant_name": rest.name,
+            "cuisine": rest.cuisine,
+            "category": dish.category,
+            "price": dish.price,
+            "is_veg": dish.is_veg,
+            "jain_friendly": dish.jain_friendly,
+            "spice_level": dish.spice_level,
+            "rating": dish.rating,
+            "prep_time_min": dish.prep_time_min,
+            "allergens": _effective_dish_allergens(dish),
+            "description_untrusted": clean_desc,
+            "injection_sanitized": sanitized,
+            "match_score": round(score, 2),
+            "context_reason": (
+                f"Great for {window}"
+                if weather.get("condition") in ("unknown", "pleasant")
+                else f"{weather['condition'].title()} {window} pick"
+            ),
+        }
+        if bill <= user.budget:
+            scored.append((score, entry))
+        else:
+            safe_over_budget.append((bill, -score, entry))
+    if not scored and safe_over_budget:
+        safe_over_budget.sort(key=lambda item: (item[0], item[1]))
+        scored = [(entry["match_score"], entry) for _bill, _neg_score, entry in safe_over_budget[:limit]]
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["price"]))
     return {

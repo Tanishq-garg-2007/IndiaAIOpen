@@ -97,7 +97,7 @@ async def search_restaurants(
     min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     max_eta_min: Annotated[int | None, Field(gt=0)] = None,
     exclude_allergens: list[str] | None = None,
-    only_open: bool = False,
+    only_open: bool = True,
     limit: Annotated[int, Field(ge=1, le=50)] = 8,
 ) -> SearchRestaurantsOutput:
     params = SearchRestaurantsInput(
@@ -123,7 +123,8 @@ async def search_restaurants(
         user = await _load_authenticated_user(db)
         output = await commerce_service.search_restaurants(db, user, params)
     for restaurant in output.restaurants:
-        restaurant.description_untrusted = ""
+        if restaurant.injection_sanitized:
+            restaurant.description_untrusted = ""
     return output
 
 
@@ -162,10 +163,11 @@ async def get_menu(
             output = await commerce_service.get_menu(db, user, params, profile_safe_only=True)
         except LookupError as exc:
             return GetMenuOutput(ok=False, error=GuardrailError(code="NOT_FOUND", message=str(exc)))
-    if output.restaurant:
+    if output.restaurant and output.restaurant.injection_sanitized:
         output.restaurant.description_untrusted = ""
     for dish in output.dishes:
-        dish.description_untrusted = ""
+        if dish.injection_sanitized:
+            dish.description_untrusted = ""
         dish.name, sanitized = sanitize_text(dish.name)
         dish.injection_sanitized = dish.injection_sanitized or sanitized
     return output
@@ -254,16 +256,19 @@ async def preview_order(
         "Show the exact preview to the user and wait for their explicit approval before calling. "
         "Place an order using the valid confirmation_id from that approved preview. "
         "For a high-value order, first call with high_value_confirmed=False. "
-        "Ask the user to confirm again, then call with high_value_confirmed=True and the same ID."
+        "Ask the user to confirm again, then send the same preview ID, the reconfirmation_id from the challenge, "
+        "and high_value_confirmed=True."
     ),
 )
 async def place_order(
     confirmation_id: str,
     high_value_confirmed: bool = False,
+    reconfirmation_id: Annotated[str | None, Field(max_length=36)] = None,
 ) -> PlaceOrderOutput:
     params = PlaceOrderInput(
         confirmation_id=confirmation_id,
         high_value_confirmed=high_value_confirmed,
+        reconfirmation_id=reconfirmation_id,
     )
     async with AsyncSessionLocal() as db:
         user = await _load_authenticated_user(db)
@@ -405,12 +410,13 @@ class _MCPBearerAuthMiddleware:
             return
 
         token = _extract_bearer_token(scope)
+        auth_401_headers = [(b"www-authenticate", b"Bearer"), *origin_headers]
         if not token:
             await _send_json(
                 send,
                 401,
                 {"detail": "Missing or malformed Authorization Bearer token"},
-                extra_headers=origin_headers,
+                extra_headers=auth_401_headers,
             )
             return
 
@@ -422,11 +428,11 @@ class _MCPBearerAuthMiddleware:
                 send,
                 401,
                 {"detail": str(exc.detail)},
-                extra_headers=origin_headers,
+                extra_headers=auth_401_headers,
             )
             return
         except ValueError as exc:
-            await _send_json(send, 401, {"detail": str(exc)}, extra_headers=origin_headers)
+            await _send_json(send, 401, {"detail": str(exc)}, extra_headers=auth_401_headers)
             return
         except Exception:
             logger.exception("Unexpected error authenticating MCP request")
@@ -438,7 +444,7 @@ class _MCPBearerAuthMiddleware:
                 send,
                 401,
                 {"detail": "Invalid or expired token"},
-                extra_headers=origin_headers,
+                extra_headers=auth_401_headers,
             )
             return
 

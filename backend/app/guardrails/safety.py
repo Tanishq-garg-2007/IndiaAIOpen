@@ -21,6 +21,7 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "moongphali",
         "shengdana",
         "singdana",
+        "मूंगफली", "मूँगफली",
     ],
     "dairy": [
         "dairy",
@@ -55,8 +56,9 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "kulfi",
         "makhani",
         "butter chicken",
+        "lactose", "दूध", "डेयरी",
     ],
-    "nuts": [
+    "tree_nut": [
         "nuts",
         "nut",
         "tree nut",
@@ -85,6 +87,7 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "brazil nut",
         "pine nut",
         "chilgoza",
+        "मेवे", "काजू", "बादाम",
     ],
     "gluten": [
         "gluten",
@@ -110,7 +113,7 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "bread",
         "noodles",
     ],
-    "soy": ["soy", "soya", "soybean", "soybeans", "tofu", "edamame", "soy sauce"],
+    "soy": ["soy", "soya", "soybean", "soybeans", "tofu", "edamame", "soy sauce", "सोया", "सोयाबीन"],
     "shellfish": [
         "shellfish",
         "prawn",
@@ -129,9 +132,10 @@ ALLERGEN_SYNONYMS: dict[str, list[str]] = {
         "oysters",
         "clam",
         "clams",
+        "seafood", "झींगा", "केकड़ा",
     ],
-    "fish": ["fish", "salmon", "surmai", "pomfret", "rohu", "tuna", "machli", "macchi"],
-    "egg": ["egg", "eggs", "anda", "ande", "omelette", "omelet", "egg bhurji", "anda bhurji", "mayo", "mayonnaise"],
+    "fish": ["fish", "seafood", "salmon", "surmai", "pomfret", "rohu", "tuna", "machli", "macchi", "मछली"],
+    "egg": ["egg", "eggs", "anda", "ande", "omelette", "omelet", "egg bhurji", "anda bhurji", "mayo", "mayonnaise", "अंडा", "अंडे"],
     "sesame": ["sesame", "til", "tahini", "gingelly"],
     "mustard": ["mustard", "rai", "sarso", "sarson"],
 }
@@ -150,6 +154,10 @@ _ALLERGEN_REGEXES: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     )
     for canonical, terms in ALLERGEN_SYNONYMS.items()
+}
+_BROAD_ALLERGENS = {
+    "nut": {"peanut", "tree_nut"}, "nuts": {"peanut", "tree_nut"},
+    "मेवे": {"peanut", "tree_nut"}, "seafood": {"fish", "shellfish"},
 }
 
 _DIET_STRICTNESS: dict[DietType, int] = {
@@ -170,6 +178,9 @@ def normalize_allergens(allergens: Iterable[str] | None) -> set[str]:
         term = re.sub(r"[_\s\-\u2010-\u2015]+", " ", term)
         if not term:
             continue
+        if term in _BROAD_ALLERGENS:
+            normalized.update(_BROAD_ALLERGENS[term])
+            continue
         canonical = _SYNONYM_TO_CANONICAL.get(term)
         if canonical:
             normalized.add(canonical)
@@ -180,9 +191,16 @@ def normalize_allergens(allergens: Iterable[str] | None) -> set[str]:
             if pattern.search(term):
                 normalized.add(key)
                 matched = True
+        broad_term = re.fullmatch(r"(nut|nuts|seafood|मेवे)(?: allergy| intolerance)?", term)
+        if broad_term:
+            normalized.update(_BROAD_ALLERGENS[broad_term[1]])
         if not matched:
             normalized.add(term)
     return normalized
+
+
+def unknown_allergens(allergens: Iterable[str] | None) -> set[str]:
+    return normalize_allergens(allergens) - ALLERGEN_SYNONYMS.keys()
 
 
 _ALLERGEN_NEGATION_PATTERNS: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {}
@@ -210,7 +228,8 @@ _SAFE_COMPOUND_RE: dict[str, re.Pattern[str]] = {
     ),
     "gluten": re.compile(
         r"\bgluten[- ]free\s+(?:flour|roti|paratha|chapati|naan|kulcha|bhatura|bread|pasta|noodles|semolina)\b"
-        r"|\b(?:almond|rice|buckwheat|millet|oat|coconut|chickpea|gram|besan|ragi|jowar|bajra)\s+flour\b",
+        r"|\b(?:almond|rice|buckwheat|millet|oat|coconut|chickpea|gram|besan|ragi|jowar|bajra)\s+flour\b"
+        r"|\b(?:rice|glass)\s+noodles?\b|\brice\s+vermicelli\b",
         re.IGNORECASE,
     ),
     "egg": re.compile(
@@ -268,6 +287,29 @@ def _flatten_text(value: str | Iterable[str] | None) -> str:
     if isinstance(value, str):
         return value
     return " ".join(str(part) for part in value if part)
+
+
+_MEAT_TERM_ALT = r"(?:chicken|mutton|lamb|beef|pork|bacon|ham|prawn|shrimp|crab|lobster|fish|salmon|tuna|anchovy|squid|keema|pepperoni|salami|sausage)"
+_MEAT_FORBIDDEN_RE = re.compile(rf"\b{_MEAT_TERM_ALT}\b", re.IGNORECASE)
+_SAFE_MEAT_COMPOUND_RE = re.compile(
+    r"\b(?:veg|vegetarian|soya|soy|mock|plant[- ]based|tofu|paneer|jackfruit)\s+(?:chicken|mutton|fish|keema|pepperoni|sausage|bacon|ham)\b"
+    r"|\b(?:no|without)\s+" + _MEAT_TERM_ALT + r"\b",
+    re.IGNORECASE,
+)
+
+
+def _find_hidden_meat_terms(text: str) -> list[str]:
+    if not text:
+        return []
+    scrubbed = _SAFE_MEAT_COMPOUND_RE.sub(" ", text)
+    seen: set[str] = set()
+    hits: list[str] = []
+    for match in _MEAT_FORBIDDEN_RE.finditer(scrubbed):
+        term = match.group(0).lower()
+        if term not in seen:
+            seen.add(term)
+            hits.append(term)
+    return hits
 
 
 def _find_hidden_jain_ingredients(text: str) -> list[str]:
@@ -432,6 +474,19 @@ def check_diet_conflict(
                     "contains_egg": contains_egg,
                 },
             )
+        if hidden_meat := _find_hidden_meat_terms(f"{dish_name} {dish_desc} {_flatten_text(ingredients)}"):
+            return GuardrailError(
+                code="DIET_BLOCK",
+                message=(
+                    f"Blocked: '{dish_name or 'This dish'}' appears to contain non-veg ingredients "
+                    f"({', '.join(hidden_meat)}) and violates your Vegetarian diet preference."
+                ),
+                details={
+                    "required_diet": user_diet.value,
+                    "is_veg": is_veg,
+                    "hidden_ingredients": hidden_meat,
+                },
+            )
         return None
 
     if user_diet == DietType.eggetarian:
@@ -444,6 +499,19 @@ def check_diet_conflict(
                     "is_veg": is_veg,
                     "jain_friendly": jain_friendly,
                     "contains_egg": contains_egg,
+                },
+            )
+        if hidden_meat := _find_hidden_meat_terms(f"{dish_name} {dish_desc} {_flatten_text(ingredients)}"):
+            return GuardrailError(
+                code="DIET_BLOCK",
+                message=(
+                    f"Blocked: '{dish_name or 'This dish'}' appears to contain non-veg ingredients "
+                    f"({', '.join(hidden_meat)}) and violates your Eggetarian diet preference."
+                ),
+                details={
+                    "required_diet": user_diet.value,
+                    "is_veg": is_veg,
+                    "hidden_ingredients": hidden_meat,
                 },
             )
         return None

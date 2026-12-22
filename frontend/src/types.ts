@@ -12,7 +12,7 @@ export const CITIES = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', '
 export const COMMON_ALLERGENS = [
   'peanut',
   'dairy',
-  'nuts',
+  'tree_nut',
   'gluten',
   'soy',
   'shellfish',
@@ -247,10 +247,11 @@ export interface GroupMember {
 
 export interface GroupOrderView {
   share_code: string;
-  host_user_id: string;
+  host_user_id: string | null;
   restaurant_id: string | null;
   restaurant_name: string | null;
-  members: GroupMember[];
+  members: Array<{ name: string; member_id?: string; is_host?: boolean }>;
+  member_session_token?: string | null;
   items: CartLine[];
   union_allergens: string[];
   strictest_diet: DietType;

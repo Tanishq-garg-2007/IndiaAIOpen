@@ -1,3 +1,5 @@
+> Historical internal review. Findings and scores describe the reviewed snapshot.
+
 # Twiggy Genie — Quality Review
 
 **Review Date:** 2026-12-22  

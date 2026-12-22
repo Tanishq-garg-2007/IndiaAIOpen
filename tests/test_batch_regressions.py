@@ -287,8 +287,8 @@ async def test_commerce_search_filters_multiword_query_and_menu_limit(runtime):
             db, user, SearchRestaurantsInput(city="Bengaluru", min_spice=2, max_eta_min=100,
                                              dish_query="spicy paneer", limit=25)
         )
-        assert search.applied_filters["min_spice"] == 2
-        assert search.applied_filters["max_eta_min"] == 100
+        assert search.applied_filters.min_spice == 2
+        assert search.applied_filters.max_eta_min == 100
         assert all(r.eta_min <= 100 for r in search.restaurants)
         assert search.restaurants, "Expected a restaurant matching multi-word spicy paneer query"
         menu = await service.get_menu(

@@ -22,6 +22,21 @@ from app.schemas.contracts import CITIES
 logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
+_COURSE_PATTERNS = (
+    ("Desserts", re.compile(r"\b(?:gulab jamun|jalebi|rasgulla|rasmalai|kheer|halwa|kulfi|ice cream|brownie|cake|payasam|rabri|sandesh|shrikhand|peda|modak|laddoo|laddu|barfi)\b", re.I)),
+    ("Breads", re.compile(r"\b(?:naan|roti|chapati|paratha|kulcha|bhatura|puri)\b", re.I)),
+    ("Beverages", re.compile(r"\b(?:lassi|chai|coffee|juice|lemonade|chaas)\b", re.I)),
+)
+
+
+def _catalog_course(name: str, cuisine: str) -> str:
+    if cuisine.casefold() == "desserts":
+        return "Desserts"
+    for course, pattern in _COURSE_PATTERNS:
+        if pattern.search(name):
+            return course
+    return "Mains"
+
 CITY_COORDS: dict[str, tuple[float, float]] = {
     "Bengaluru": (12.9716, 77.5946),
     "Mumbai": (19.0760, 72.8777),
@@ -259,6 +274,7 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
                 rating=float(row.get("rating") or 4.1),
                 prep_time_min=prep_val,
                 is_open=_parse_bool(open_raw, True),
+                open_hours=str(row.get("open_hours") or "").strip() or None,
                 avg_price=avg_price,
                 lat=lat,
                 lng=lng,
@@ -297,7 +313,9 @@ async def _load_from_data_dir(session: AsyncSession, data_dir: Path) -> dict[str
                 id=d_id,
                 restaurant_id=restaurant_id,
                 name=str(row.get("name") or f"Dish {idx + 1}"),
-                category=str(row.get("category") or "").strip() or cuisine_by_rest.get(restaurant_id) or "Mains",
+                category=str(row.get("category") or "").strip() or _catalog_course(
+                    str(row.get("name") or ""), cuisine_by_rest.get(restaurant_id, ""),
+                ),
                 price=float(row.get("price") or 200.0),
                 is_veg=is_veg,
                 jain_friendly=_parse_bool(jain_raw, False),
@@ -437,6 +455,29 @@ def _official_data_has_r001(data_dir: Path) -> bool:
     return any(str(row.get("id") or "") == "R001" for row in r_rows)
 
 
+async def _backfill_official_courses_and_hours(session: AsyncSession, data_dir: Path) -> None:
+    missing_hours = await session.scalar(
+        select(Restaurant.id).where(Restaurant.open_hours.is_(None)).limit(1)
+    )
+    if missing_hours is None:
+        return
+    official_hours = {
+        str(row["id"]): str(row.get("open_hours") or "").strip()
+        for row in _read_records(data_dir / "restaurants.json") if row.get("id")
+    }
+    restaurants = (await session.scalars(select(Restaurant).where(Restaurant.id.in_(official_hours)))).all()
+    cuisines = {restaurant.id: restaurant.cuisine for restaurant in restaurants}
+    for restaurant in restaurants:
+        if restaurant.open_hours is None and official_hours[restaurant.id]:
+            restaurant.open_hours = official_hours[restaurant.id]
+    dishes = (await session.scalars(select(Dish).where(Dish.restaurant_id.in_(cuisines)))).all()
+    for dish in dishes:
+        cuisine = cuisines[dish.restaurant_id]
+        if dish.category == cuisine:
+            dish.category = _catalog_course(dish.name, cuisine)
+    await session.commit()
+
+
 async def seed_database(session: AsyncSession, data_dir: str | Path | None = None) -> dict[str, int]:
     target_dir = Path(data_dir) if data_dir is not None else _DEFAULT_DATA_DIR
     existing_r = int((await session.execute(select(func.count(Restaurant.id)))).scalar_one() or 0)
@@ -445,6 +486,8 @@ async def seed_database(session: AsyncSession, data_dir: str | Path | None = Non
             has_r001 = (
                 await session.execute(select(Restaurant.id).where(Restaurant.id == "R001"))
             ).scalar_one_or_none() is not None
+            if has_r001:
+                await _backfill_official_courses_and_hours(session, target_dir)
             if not has_r001:
                 references = sum([
                     int(await session.scalar(select(func.count(model.id))) or 0)

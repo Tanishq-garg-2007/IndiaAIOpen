@@ -214,6 +214,7 @@ class GuardrailError(BaseModel):
         "EXPIRED_CONFIRMATION",
         "CART_MISMATCH",
         "DELIVERY_ADDRESS_UNVERIFIED",
+        "OUTSIDE_DELIVERY_AREA",
         "UNAUTHORIZED_USER",
         "EMPTY_CART",
         "NOT_FOUND",
@@ -245,6 +246,23 @@ class TurnTelemetry(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class DishMatch(BaseModel):
+    dish_id: str
+    name: str
+    category: str
+    price: float
+    rating: float
+    estimated_total: float
+    quantity: int
+    spice_level: int
+    prep_time_min: int
+    eta_min: int | None = None
+    is_veg: bool
+    jain_friendly: bool
+    contains_egg: bool = False
+    allergens: list[str] = Field(default_factory=list)
+
+
 class RestaurantSummary(BaseModel):
     id: str
     name: str
@@ -260,7 +278,7 @@ class RestaurantSummary(BaseModel):
     lng: float
     description_untrusted: str = ""
     injection_sanitized: bool = False
-    matching_dishes: list[dict[str, Any]] = Field(default_factory=list)
+    matching_dishes: list[DishMatch] = Field(default_factory=list)
 
 
 class DishItem(BaseModel):
@@ -286,6 +304,7 @@ class DishItem(BaseModel):
 class CartLine(BaseModel):
     dish_id: str
     dish_name: str
+    category: str | None = None
     restaurant_id: str
     restaurant_name: str
     quantity: int
@@ -315,6 +334,12 @@ class CartState(BaseModel):
     union_allergens: list[str] = Field(default_factory=list)
 
 
+class OrderStatusEntry(BaseModel):
+    status: OrderStatus
+    timestamp: datetime
+    note: str = ""
+
+
 class OrderRecord(BaseModel):
     id: str
     user_id: str
@@ -330,7 +355,7 @@ class OrderRecord(BaseModel):
     delivery_address: str
     created_at: datetime
     updated_at: datetime
-    status_history: list[dict[str, Any]] = Field(default_factory=list)
+    status_history: list[OrderStatusEntry] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +379,7 @@ class SearchRestaurantsInput(BaseModel):
     max_spice: int | None = Field(default=None, ge=0, le=5)
     max_eta_min: int | None = Field(default=None, gt=0)
     exclude_allergens: list[str] = Field(default_factory=list)
-    only_open: bool = False
+    only_open: bool = True
     limit: int = Field(default=8, ge=1, le=50)
 
     @field_validator("diet", mode="before")
@@ -369,10 +394,28 @@ class SearchRestaurantsInput(BaseModel):
         return self
 
 
+class SearchAppliedFilters(BaseModel):
+    city: str | None = None
+    query: str | None = None
+    restaurant_query: str | None = None
+    dish_query: str | None = None
+    cuisine: str | None = None
+    diet: DietType | None = None
+    max_price: float | None = None
+    max_total: float | None = None
+    quantity: int | None = None
+    min_rating: float | None = None
+    min_spice: int | None = None
+    max_spice: int | None = None
+    max_eta_min: int | None = None
+    exclude_allergens: list[str] = Field(default_factory=list)
+    only_open: bool | None = None
+
+
 class SearchRestaurantsOutput(BaseModel):
     restaurants: list[RestaurantSummary]
     total_found: int
-    applied_filters: dict[str, Any] = Field(default_factory=dict)
+    applied_filters: SearchAppliedFilters = Field(default_factory=SearchAppliedFilters)
 
 
 class GetMenuInput(BaseModel):
@@ -418,6 +461,11 @@ class AddToCartInput(BaseModel):
     exclude_allergens: list[str] = Field(default_factory=list)
     diet: DietType | None = None
 
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
+
 
 class AddToCartOutput(BaseModel):
     ok: bool
@@ -441,6 +489,11 @@ class PreviewOrderInput(BaseModel):
     exclude_allergens: list[str] = Field(default_factory=list)
     diet: DietType | None = None
 
+    @field_validator("diet", mode="before")
+    @classmethod
+    def _coerce_diet(cls, value: Any) -> Any:
+        return normalize_diet_value(value)
+
 
 class PreviewOrderOutput(BaseModel):
     ok: bool
@@ -456,6 +509,7 @@ class PreviewOrderOutput(BaseModel):
 class PlaceOrderInput(BaseModel):
     confirmation_id: str
     high_value_confirmed: bool = False
+    reconfirmation_id: str | None = Field(default=None, max_length=36)
 
 
 class PlaceOrderOutput(BaseModel):
@@ -513,6 +567,7 @@ class GroupOrderView(BaseModel):
     subtotal: float = 0.0
     total: float = 0.0
     status: str = "OPEN"
+    member_session_token: str | None = Field(default=None, repr=False)
 
 
 class ChatRequest(BaseModel):

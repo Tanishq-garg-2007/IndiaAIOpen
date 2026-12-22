@@ -1,9 +1,17 @@
+databases:
+  - name: twiggy-genie-judge-db
+    plan: free
+    region: oregon
+    ipAllowList: []
+
 services:
   - type: web
-    name: twiggy-ai-commerce
+    name: twiggy-genie-judge
+    plan: free
+    region: oregon
     runtime: python
     buildCommand: pip install -r backend/requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: python -m app.db.migrate && uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
       - key: PYTHONPATH
@@ -11,11 +19,13 @@ services:
       - key: APP_ENV
         value: production
       - key: ENABLE_EVAL_TOKENS
-        sync: false
+        value: "true"
       - key: DATABASE_URL
-        sync: false
+        fromDatabase:
+          name: twiggy-genie-judge-db
+          property: connectionString
       - key: JWT_SECRET
-        sync: false
+        generateValue: true
       - key: JWT_ALGORITHM
         value: HS256
       - key: JWT_EXPIRE_MINUTES

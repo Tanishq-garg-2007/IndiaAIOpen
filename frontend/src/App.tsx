@@ -105,6 +105,11 @@ export default function App() {
     } catch {
       setCart(null);
     }
+    const pendingGroup = sessionStorage.getItem('twiggy-return-to-group');
+    if (pendingGroup) {
+      sessionStorage.removeItem('twiggy-return-to-group');
+      navigate(`/group/${encodeURIComponent(pendingGroup)}`);
+    }
   }
 
   function handleLogout() {
@@ -144,9 +149,15 @@ export default function App() {
   if (groupCode) {
     return (
       <GroupOrderPage
+        key={groupCode}
         shareCode={groupCode}
         user={user}
         onBackHome={() => navigate('/')}
+        onSignIn={() => {
+          sessionStorage.setItem('twiggy-return-to-group', groupCode);
+          navigate('/');
+        }}
+        onCartImported={setCart}
       />
     );
   }
@@ -339,6 +350,7 @@ function AuthGate({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
+  const [signupAddress, setSignupAddress] = useState('');
 
   function toggleAllergen(a: string) {
     setAllergens((prev) => (prev.includes(a) ? prev.filter((x) => x !== a) : [...prev, a]));
@@ -371,6 +383,7 @@ function AuthGate({
           email,
           password,
           name: name || 'Twiggy User',
+          address: signupAddress.trim(),
           city,
           diet,
           allergens,
@@ -495,6 +508,15 @@ function AuthGate({
                   placeholder="Full name"
                   required
                   className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-sm outline-none focus:border-orange-400 focus:bg-white"
+                />
+                <input
+                  aria-label="Delivery address"
+                  autoComplete="street-address"
+                  value={signupAddress}
+                  onChange={(e) => setSignupAddress(e.target.value)}
+                  placeholder="Delivery address"
+                  required
+                  className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-sm"
                 />
                 <div className="grid grid-cols-2 gap-3">
                   <CityField value={city} onChange={setCity} />

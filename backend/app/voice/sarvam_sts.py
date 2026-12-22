@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 BASE_KEYTERMS = ["Jain", "paneer", "biryani", "no peanuts", "veg", "nonveg", "order", "cart"]
 MAX_KEYTERMS = 50
 MAX_KEYTERM_LEN = 64
-MAX_SPOKEN_WORDS = 25
+MAX_SPOKEN_WORDS = 60
 
 _CODEC_MIME: dict[str, str] = {
     "mp3": "audio/mpeg",

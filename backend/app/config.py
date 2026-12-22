@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     mcp_in_process: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
     simulator_step_seconds: float = 4.0
+    enforce_open_hours: bool = False
     high_value_threshold_inr: float = 2000.0
     confirmation_ttl_seconds: int = 300
     usd_to_inr: float = 84.0
@@ -65,6 +66,10 @@ class Settings(BaseSettings):
             len(secret.encode("utf-8")) < 32 or secret == _DEVELOPMENT_JWT_SECRET
         ):
             raise RuntimeError("Production requires a unique JWT_SECRET of at least 32 bytes.")
+        if self.app_env == "production" and not self.database_url.startswith(
+            ("postgresql://", "postgresql+asyncpg://", "postgres://")
+        ):
+            raise RuntimeError("Production requires a PostgreSQL DATABASE_URL.")
 
 
 @lru_cache(maxsize=1)

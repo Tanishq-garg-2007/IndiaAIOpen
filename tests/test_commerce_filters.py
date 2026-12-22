@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,25 @@ from app.db.models import Order, Restaurant
 from app.seed import seed_database
 from app.commerce.service import compute_eta_min, haversine_km
 from app.commerce import simulator
+from app.commerce import helpers
+from app.config import Settings
+
+
+@pytest.mark.parametrize(("hours", "now", "expected"), [
+    ("10:00-23:00", "2026-05-01T09:59:00+05:30", False),
+    ("10:00-23:00", "2026-05-01T10:00:00+05:30", True),
+    ("10:00-23:00", "2026-05-01T23:00:00+05:30", False),
+    ("18:00-02:00", "2026-05-01T17:59:00+05:30", False),
+    ("18:00-02:00", "2026-05-01T18:00:00+05:30", True),
+    ("18:00-02:00", "2026-05-02T01:59:00+05:30", True),
+    ("18:00-02:00", "2026-05-02T02:00:00+05:30", False),
+])
+def test_india_open_hours_clock_and_midnight(monkeypatch, hours, now, expected):
+    monkeypatch.setattr(helpers, "get_settings", lambda: Settings(_env_file=None, enforce_open_hours=True))
+    restaurant = Restaurant(is_open=True, open_hours=hours)
+    assert helpers.restaurant_is_open(restaurant, datetime.fromisoformat(now)) is expected
+    restaurant.is_open = False
+    assert not helpers.restaurant_is_open(restaurant, datetime.fromisoformat(now))
 
 
 @pytest.fixture
@@ -122,7 +142,7 @@ async def test_closed_restaurant_blocks_cart_preview_and_checkout(client_db):
 
 
 @pytest.mark.asyncio
-async def test_order_simulator_progression_and_cancel_stop(client_db):
+async def test_order_simulator_progression_and_cancel_stop(client_db, monkeypatch):
     _, factory = client_db
     async with factory() as db:
         restaurant = (await db.execute(select(Restaurant).limit(1))).scalar_one()
@@ -138,6 +158,23 @@ async def test_order_simulator_progression_and_cancel_stop(client_db):
         order = await db.get(Order, order_id)
         assert order.status == "DELIVERED"
         assert [item["status"] for item in order.status_history] == [
+            "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"
+        ]
+
+    async with factory() as db:
+        order = await db.get(Order, order_id)
+        order.status = "PREPARING"
+        order.status_history = list(order.status_history[:2])
+        await db.commit()
+    schedule = simulator.schedule_order_simulation
+    monkeypatch.setattr(simulator, "schedule_order_simulation", lambda oid, uid: schedule(oid, uid, 0.05))
+    await simulator.resume_pending_orders()
+    resumed = list(simulator._active_tasks.values())
+    assert resumed
+    await asyncio.wait_for(asyncio.gather(*resumed), timeout=15)
+    async with factory() as db:
+        order = await db.get(Order, order_id)
+        assert [event["status"] for event in order.status_history] == [
             "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"
         ]
 

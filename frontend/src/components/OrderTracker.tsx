@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, ChefHat, Clock, Bike, XCircle, PackageCheck, Loader2 } from 'lucide-react';
-import { cancelOrder, getOrderStreamUrl } from '../api';
+import { cancelOrder, streamOrder } from '../api';
 import type { OrderRecord, OrderStatus, OrderStreamEvent } from '../types';
 
 const STEPS: Array<{ status: OrderStatus; label: string; Icon: typeof Clock }> = [
@@ -33,31 +33,34 @@ export function OrderTracker({ order, onOrderUpdated }: OrderTrackerProps) {
       setConnected(false);
       return;
     }
-    const es = new EventSource(getOrderStreamUrl(order.id));
-    es.onopen = () => setConnected(true);
-
-    const handleStatus = (evt: MessageEvent) => {
+    const aborter = new AbortController();
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const connect = async () => {
       try {
-        const data = JSON.parse(evt.data) as OrderStreamEvent;
+        await streamOrder(order.id, (event, payload) => {
+        if (event !== 'order_status' || !payload || typeof payload !== 'object') return;
+        const data = payload as OrderStreamEvent;
         if (data.status) setStatus(data.status);
         if (typeof data.eta_min === 'number') setEtaMin(data.eta_min);
         if (data.status === 'DELIVERED' || data.status === 'CANCELLED') {
-          es.close();
+          aborter.abort();
           setConnected(false);
         }
+        }, () => setConnected(true), aborter.signal);
       } catch {
-        // ignore malformed event
+        // Retry a dropped tracking connection while this card is mounted.
+      } finally {
+        if (!aborter.signal.aborted) {
+          setConnected(false);
+          retry = setTimeout(() => void connect(), 2500);
+        }
       }
     };
-
-    es.addEventListener('order_status', handleStatus as EventListener);
-    es.onerror = () => {
-      setConnected(false);
-    };
+    void connect();
 
     return () => {
-      es.removeEventListener('order_status', handleStatus as EventListener);
-      es.close();
+      aborter.abort();
+      if (retry !== undefined) clearTimeout(retry);
     };
   }, [order.id]);
 

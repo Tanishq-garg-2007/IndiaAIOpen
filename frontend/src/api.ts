@@ -174,9 +174,16 @@ export const cancelOrder = (order_id: string, reason = 'User requested cancellat
     body: JSON.stringify({ reason }),
   });
 
-export function getOrderStreamUrl(orderId: string): string {
-  const token = getToken() ?? '';
-  return `${API_BASE}/api/orders/${encodeURIComponent(orderId)}/stream?token=${encodeURIComponent(token)}`;
+export async function streamOrder(
+  orderId: string, onEvent: (event: string, data: unknown) => void, onOpen: () => void, signal: AbortSignal,
+) {
+  const token = getToken();
+  const headers = new Headers({ Accept: 'text/event-stream' });
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const response = await fetch(`${API_BASE}/api/orders/${encodeURIComponent(orderId)}/stream`, { headers, signal });
+  if (!response.ok) throw new ApiError(response.status, 'Order tracking is unavailable');
+  onOpen();
+  await consumeEventStream(response, onEvent);
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +197,7 @@ export const createGroupOrder = (restaurant_id?: string) =>
   });
 
 export const fetchGroupOrder = (code: string) =>
-  request<GroupOrderView>(`/api/group/${encodeURIComponent(code)}`, {}, false);
+  request<GroupOrderView>(`/api/group/${encodeURIComponent(code)}`);
 
 export const joinGroupOrder = (code: string, member: GroupMember) =>
   request<GroupOrderView>(
@@ -199,15 +206,20 @@ export const joinGroupOrder = (code: string, member: GroupMember) =>
     false,
   );
 
-export const addGroupItem = (code: string, dish_id: string, quantity = 1, added_by = 'guest') =>
+export const addGroupItem = (code: string, dish_id: string, memberToken: string, quantity = 1) =>
   request<AddGroupItemResponse>(
     `/api/group/${encodeURIComponent(code)}/items`,
-    { method: 'POST', body: JSON.stringify({ dish_id, quantity, added_by }) },
+    { method: 'POST', headers: { 'X-Twiggy-Group-Session': memberToken }, body: JSON.stringify({ dish_id, quantity }) },
     false,
   );
 
-export const checkoutGroupOrder = (code: string) =>
-  request<AddToCartOutput>(`/api/group/${encodeURIComponent(code)}/checkout`, { method: 'POST' });
+export const checkoutGroupOrder = (code: string, replaceExisting = false) =>
+  request<AddToCartOutput>(`/api/group/${encodeURIComponent(code)}/checkout`,
+    { method: 'POST', body: JSON.stringify({ replace_existing: replaceExisting }) });
+
+export const removeGroupMember = (code: string, memberId: string) =>
+  request<GroupOrderView>(`/api/group/${encodeURIComponent(code)}/members/${encodeURIComponent(memberId)}`,
+    { method: 'DELETE' });
 
 // ---------------------------------------------------------------------------
 // Context, Telemetry & Benchmarks
@@ -216,7 +228,7 @@ export const checkoutGroupOrder = (code: string) =>
 export const fetchContextSuggestions = (limit = 6) =>
   request<ContextSuggestionsResponse>(`/api/context/suggestions?limit=${limit}`);
 
-export const fetchTelemetrySummary = () => request<TelemetrySummary>('/api/telemetry/summary', {}, false);
+export const fetchTelemetrySummary = () => request<TelemetrySummary>('/api/telemetry/summary');
 
 export const fetchBenchmarks = () => request<BenchmarksResponse>('/api/benchmarks', {}, false);
 
@@ -282,8 +294,11 @@ export async function streamChat(
     throw new ApiError(res.status, msg);
   }
 
-  if (!res.body) throw new ApiError(500, 'Empty stream response');
+  await consumeEventStream(res, onEvent);
+}
 
+async function consumeEventStream(res: Response, onEvent: (event: string, data: unknown) => void) {
+  if (!res.body) throw new ApiError(500, 'Empty stream response');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';

@@ -6,9 +6,10 @@ import math
 import re
 import secrets
 import string
-from datetime import timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
+from app.config import get_settings
 from app.db.models import Dish, Order, Restaurant, User
 from app.guardrails.safety import (
     check_allergen_conflict,
@@ -21,14 +22,32 @@ from app.schemas.contracts import (
     CartLine,
     DietType,
     DishItem,
+    DishMatch,
     GuardrailError,
     OrderRecord,
     OrderStatus,
     RestaurantSummary,
+    normalize_city,
 )
 
 DELIVERY_FEE_INR = 40.0
 TAX_RATE = 0.05
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def restaurant_is_open(restaurant: Restaurant, now: datetime | None = None) -> bool:
+    if not restaurant.is_open:
+        return False
+    if not get_settings().enforce_open_hours or not restaurant.open_hours:
+        return True
+    try:
+        opens, closes = (time.fromisoformat(value.strip()) for value in restaurant.open_hours.split("-"))
+    except ValueError:
+        return False
+    local = (now or datetime.now(timezone.utc)).astimezone(_IST).time()
+    if opens == closes:
+        return True
+    return opens <= local < closes if opens < closes else local >= opens or local < closes
 
 _QUERY_FILLER_WORDS = frozenset(
     {
@@ -113,7 +132,7 @@ def _effective_dish_allergens(dish: Dish) -> list[str]:
 def _restaurant_to_summary(
     rest: Restaurant,
     user: User,
-    matching_dishes: list[dict[str, Any]] | None = None,
+    matching_dishes: list[DishMatch] | None = None,
 ) -> RestaurantSummary:
     distance = haversine_km(user.lat, user.lng, rest.lat, rest.lng)
     rname, name_sanitized = sanitize_text(rest.name)
@@ -127,7 +146,7 @@ def _restaurant_to_summary(
         prep_time_min=int(rest.prep_time_min),
         eta_min=compute_eta_min(int(rest.prep_time_min), distance),
         distance_km=distance,
-        is_open=bool(rest.is_open),
+        is_open=restaurant_is_open(rest),
         avg_price=float(rest.avg_price),
         lat=float(rest.lat),
         lng=float(rest.lng),
@@ -137,16 +156,25 @@ def _restaurant_to_summary(
     )
 
 
+def _safety_desc(dish: Dish) -> str:
+    """Combine sanitized and raw description so injected blocks cannot hide allergen/diet words."""
+    raw = dish.description or ""
+    cleaned, sanitized = sanitize_text(raw)
+    if not sanitized or not raw:
+        return cleaned
+    return f"{cleaned} {raw}".strip()
+
+
 def _is_dish_safe_for_user(user: User, dish: Dish) -> bool:
     """Return True when dish passes the user's diet and allergen checks."""
-    cleaned_desc, _ = sanitize_text(dish.description)
+    safety_desc = _safety_desc(dish)
     if check_diet_conflict(
         user.diet,
         dish.is_veg,
         dish.jain_friendly,
         dish.contains_egg,
         dish_name=dish.name,
-        dish_desc=cleaned_desc,
+        dish_desc=safety_desc,
         dish_allergens=dish.allergens,
     ):
         return False
@@ -154,19 +182,19 @@ def _is_dish_safe_for_user(user: User, dish: Dish) -> bool:
         user.allergens or [],
         _effective_dish_allergens(dish),
         dish.name,
-        cleaned_desc,
+        safety_desc,
     ):
         return False
     return True
 
 
-def _dish_to_compact_match(dish: Dish, distance_km: float | None = None, quantity: int = 1) -> dict[str, Any]:
+def _dish_to_compact_match(dish: Dish, distance_km: float | None = None, quantity: int = 1) -> DishMatch:
     """Compact sanitized dish summary embedded in RestaurantSummary.matching_dishes."""
     name, _ = sanitize_text(dish.name)
     price = round(float(dish.price), 2)
     payload: dict[str, Any] = {
         "dish_id": dish.id,
-        "name": name or dish.name,
+        "name": name or "Catalog dish",
         "category": dish.category,
         "price": price,
         "rating": float(dish.rating),
@@ -176,11 +204,12 @@ def _dish_to_compact_match(dish: Dish, distance_km: float | None = None, quantit
         "prep_time_min": int(dish.prep_time_min),
         "is_veg": bool(dish.is_veg),
         "jain_friendly": bool(dish.jain_friendly),
+        "contains_egg": bool(dish.contains_egg),
         "allergens": _effective_dish_allergens(dish),
     }
     if distance_km is not None:
         payload["eta_min"] = compute_eta_min(int(dish.prep_time_min), distance_km)
-    return payload
+    return DishMatch.model_validate(payload)
 
 
 def _dish_to_item(dish: Dish, restaurant_name: str = "", distance_km: float | None = None) -> DishItem:
@@ -251,13 +280,14 @@ def _dish_matches_filters(
     cleaned_desc = ""
     if diet is not None or exclude_allergens or query:
         cleaned_desc, _ = sanitize_text(dish.description)
+    safety_desc = _safety_desc(dish) if (diet is not None or exclude_allergens) else ""
     if diet is not None and check_diet_conflict(
         diet,
         dish.is_veg,
         dish.jain_friendly,
         dish.contains_egg,
         dish_name=dish.name,
-        dish_desc=cleaned_desc,
+        dish_desc=safety_desc,
         dish_allergens=dish.allergens,
     ):
         return False
@@ -265,7 +295,7 @@ def _dish_matches_filters(
         exclude_allergens,
         _effective_dish_allergens(dish),
         dish.name,
-        cleaned_desc,
+        safety_desc,
     ):
         return False
     if query:
@@ -282,7 +312,9 @@ def _dish_matches_filters(
 
 
 def _validate_dish_for_user(user: User, dish: Dish, restaurant: Restaurant) -> GuardrailError | None:
-    if not restaurant.is_open:
+    if normalize_city(user.city).casefold() != normalize_city(restaurant.city).casefold():
+        return GuardrailError(code="OUTSIDE_DELIVERY_AREA", message="This restaurant does not deliver to your profile city.")
+    if not restaurant_is_open(restaurant):
         return GuardrailError(
             code="CLOSED_RESTAURANT",
             message=f"'{restaurant.name}' is currently closed and cannot accept orders.",
@@ -294,14 +326,14 @@ def _validate_dish_for_user(user: User, dish: Dish, restaurant: Restaurant) -> G
             message=f"'{dish.name}' is currently out of stock.",
             details={"dish_id": dish.id, "dish_name": dish.name},
         )
-    cleaned_desc, _ = sanitize_text(dish.description)
+    safety_desc = _safety_desc(dish)
     diet_err = check_diet_conflict(
         user.diet,
         dish.is_veg,
         dish.jain_friendly,
         dish.contains_egg,
         dish_name=dish.name,
-        dish_desc=cleaned_desc,
+        dish_desc=safety_desc,
         dish_allergens=dish.allergens,
     )
     if diet_err is not None:
@@ -310,7 +342,7 @@ def _validate_dish_for_user(user: User, dish: Dish, restaurant: Restaurant) -> G
         user.allergens or [],
         _effective_dish_allergens(dish),
         dish.name,
-        cleaned_desc,
+        safety_desc,
     )
     if allergen_err is not None:
         return allergen_err

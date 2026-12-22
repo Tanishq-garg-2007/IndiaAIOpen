@@ -41,7 +41,7 @@ PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
     "google/gemma-4-31b-it:free": (0.0, 0.0),
 }
 
-DEFAULT_TIMEOUT_SECONDS = 8.0
+DEFAULT_TIMEOUT_SECONDS = 12.0
 FALLBACK_TIMEOUT_SECONDS = 15.0
 _BACKOFF_DELAYS = (1.0,)
 _DAILY_QUOTA_KEYWORDS = ("requests per day", "rpd", "daily")

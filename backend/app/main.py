@@ -14,9 +14,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.agent.routes import router as agent_router
 from app.auth.routes import router as auth_router
 from app.commerce.routes import router as commerce_router
+from app.commerce.simulator import resume_pending_orders, stop_order_simulations
 from app.config import get_settings
 from app.context.routes import router as context_router
-from app.db.session import AsyncSessionLocal, init_db
+from app.db.session import AsyncSessionLocal, init_db, verify_database_schema
 from app.mcp_server.server import create_mcp_http_app, mcp
 from app.seed import seed_database
 from app.voice.routes import router as voice_router
@@ -27,12 +28,20 @@ _mcp_app = create_mcp_http_app()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    get_settings().validate_startup()
-    await init_db()
+    runtime = get_settings()
+    runtime.validate_startup()
+    if runtime.app_env == "production":
+        await verify_database_schema()
+    else:
+        await init_db()
     async with AsyncSessionLocal() as session:
         await seed_database(session)
     async with mcp.session_manager.run():
-        yield
+        await resume_pending_orders()
+        try:
+            yield
+        finally:
+            await stop_order_simulations()
 
 
 app = FastAPI(

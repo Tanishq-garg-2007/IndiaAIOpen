@@ -72,7 +72,7 @@ stateDiagram-v2
     TokenIssued --> RejectedUser: token.user_id != caller\n(UNAUTHORIZED_USER)
     TokenIssued --> RejectedMismatch: hash != cart_hash\n(CART_MISMATCH)
     TokenIssued --> AwaitHighValue: total > Rs 2000 & !high_value_confirmed\n(HIGH_VALUE_RECONFIRM_REQUIRED,\ntoken stays unused)
-    AwaitHighValue --> Placed: place_order(same id, high_value_confirmed=true)\natomic UPDATE used=true
+    AwaitHighValue --> Placed: place_order(preview ID + challenge ID, high_value_confirmed=true)\natomic UPDATE used=true
     TokenIssued --> Placed: place_order(id) for standard-value orders\natomic UPDATE used=true
     Placed --> Cancelled: cancel_order()\nif PLACED or ACCEPTED
     Placed --> [*]: Simulator advances\nACCEPTED -> PREPARING ->\nOUT_FOR_DELIVERY -> DELIVERED
@@ -118,4 +118,10 @@ See the latest run in [README.md](README.md#measured-results).
 - **Official dataset & native `0–5` spice:** `seed.py` resolves `data/` relative to repo root, detects stale synthetic DBs lacking `R001`, preserves exact official `R001–R120` / `D0001–D3000` IDs, and keeps native `0–5` `spice_level` end-to-end across `contracts.py`, `mcp_server/server.py`, `commerce/routes.py`, and `CartSidebar.tsx`.
 - **Production runtime & Neon SSL:** `db/session.py` strips `sslmode`/`channel_binding` from `postgresql+asyncpg://` URLs and configures `connect_args={"ssl": "require"}`; `config.py` resolves `.env` relative to repo root and exposes `MCP_IN_PROCESS=true`, `GROQ_API_KEYS`, `GEMINI_API_KEYS`; `main.py` always seeds idempotently and exposes `mcp-session-id` + `X-TTS-Ms`; `Dockerfile` copies `evals/`; root + `frontend/vercel.json` both support SPA rewrites; `frontend/src/api.ts` uses `VITE_API_BASE_URL`.
 - **Note on `httpx2`:** Verified `mcp 2.4.0`'s `StreamableHTTPTransport` strictly depends on `httpx2` internally (`except httpx2.SSEError`, `httpx2.AsyncClient`), so `mcp_client.py` retains `httpx2` and both `pyproject.toml` and `backend/requirements.txt` explicitly pin `mcp>=2.0.0,<3.0.0` and `httpx2>=2.0.0`.
-- **Official M6 Benchmark (`data/intents.json`, 25 intents live):** **`68.0%` overall (`17/25`)**, **`81.0%` answered (`17/21`)**, **`100.0%` clarification accuracy**, **`3` direct blocks (`ALLERGEN_BLOCK` ×2, `ERROR` ×1)**, **`0` constraint violations**, **`₹0.0710`/turn**, **`86/86` pytest passed (`0` warnings)**.
+- **Current verification and benchmark results:** See the [README](README.md#verification). Scorer v3 checks the stored order after test consent and distinguishes actual model responses from catalog recovery.
+
+## State ownership
+
+- [Conversation state](backend/app/agent/conversation.py) persists allergy restrictions and turn-scoped offers. A bare affirmative can confirm the exact offer from the preceding turn. Add-item consent prepares a separate checkout preview.
+- The commerce facade delegates to [catalog](backend/app/commerce/catalog.py), [cart](backend/app/commerce/cart.py), [checkout policy](backend/app/commerce/checkout_policy.py), and [groups](backend/app/commerce/groups.py). Order creation remains in the facade and binds the preview policy and high-value challenge in a single checkout flow.
+- Production runs [the release migration](backend/app/db/migrate.py) before serving requests. The backend requires PostgreSQL and resumes pending order simulations on startup.

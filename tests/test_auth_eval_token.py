@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.main import app
 from app.auth import routes as auth_routes
+from app.auth import rate_limit
 from app.auth.security import decode_access_token
 from app.config import Settings
 from app.db import session as db_session
@@ -53,7 +54,10 @@ def test_production_startup_requires_an_explicit_strong_secret():
     for secret in ("", "short", "dev-secret-change-in-production-32-bytes"):
         with pytest.raises(RuntimeError, match="Production requires"):
             Settings(_env_file=None, app_env="production", jwt_secret=secret).validate_startup()
-    Settings(_env_file=None, app_env="production", jwt_secret="test-only-" * 5).validate_startup()
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        Settings(_env_file=None, app_env="production", jwt_secret="test-only-" * 5).validate_startup()
+    Settings(_env_file=None, app_env="production", jwt_secret="test-only-" * 5,
+             database_url="postgresql+asyncpg://user@localhost/judge").validate_startup()
 
 
 @pytest.mark.asyncio
@@ -94,6 +98,42 @@ async def test_production_eval_token_is_opt_in_and_short_lived(client, monkeypat
     claims = decode_access_token(issued.json()["token"])
     assert claims["exp"] - claims["iat"] == 15 * 60
     assert (await client.get("/api/auth/me", headers=auth(issued.json()["token"]))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_public_login_throttle_and_private_telemetry(client, monkeypatch):
+    monkeypatch.setattr(rate_limit, "_counts", {})
+    monkeypatch.setattr(rate_limit, "monotonic", lambda: 120.0)
+    for _ in range(12):
+        failed = await client.post("/api/auth/login", json={"email": "absent@test.example", "password": "wrong"})
+        assert failed.status_code == 401
+    throttled = await client.post("/api/auth/login", json={"email": "absent@test.example", "password": "wrong"})
+    assert throttled.status_code == 429 and "retry-after" in throttled.headers
+    assert (await client.get("/api/telemetry/summary")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_unsupported_location_and_unknown_allergen_are_rejected(client):
+    profile = {"diet": "veg", "allergens": [], "city": "Kolkata", "budget": 500}
+    assert (await client.post("/api/eval/token", json=profile)).status_code == 422
+    profile.update({"city": "Mumbai", "allergens": ["unknown-sulfite and dairy"]})
+    resp = await client.post("/api/eval/token", json=profile)
+    assert resp.status_code == 200, resp.text
+    me = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {resp.json()['token']}"})
+    assert me.status_code == 200
+    assert "unknown sulfite" in me.json()["allergens"] and "dairy" in me.json()["allergens"]
+
+
+@pytest.mark.asyncio
+async def test_signup_address_and_order_stream_reject_url_bearer(client):
+    created = await client.post("/api/auth/signup", json={
+        "email": "example@example.test", "password": "correct horse", "address": "29 Test Street, Bengaluru",
+    })
+    assert created.status_code == 201
+    token = created.json()["token"]
+    assert (await client.get("/api/auth/me", headers=auth(token))).json()["address"] == "29 Test Street, Bengaluru"
+    rejected = await client.get("/api/orders/nonexistent/stream", params={"token": token})
+    assert rejected.status_code == 401
 
 
 @pytest.mark.asyncio

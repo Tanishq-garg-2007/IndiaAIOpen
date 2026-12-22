@@ -93,6 +93,18 @@ class ScriptedRouter:
         return LLMResult(content=text or "Done.")
 
 
+@pytest.mark.parametrize("message", [
+    "yes please", "yes, order it", "yes place it", "sure", "haan kar do", "confirm the order",
+])
+def test_grounded_assent_phrases_are_recognized(message):
+    assert genie.is_explicit_confirmation(message)
+
+
+@pytest.mark.parametrize("message", ["yes but make it two", "no", "not yet", "haan mat karo", "yes?"])
+def test_mutations_negations_and_questions_are_not_assent(message):
+    assert not genie.is_explicit_confirmation(message)
+
+
 async def _turn(agent, factory, user_id, message, *, confirmation_id=None, high_value_confirmed=False,
                 history=None, conversation_id=None, voice_mode=False):
     async with factory() as db:
@@ -191,11 +203,9 @@ async def test_checkout_requires_consent_to_an_existing_preview(workspace_db, mo
     instead = await _turn(agent, factory, user_id, "Can you confirm the price?", confirmation_id=cid,
                           conversation_id=conv_id)
     assert instead["order"] is None and instead["preview"] is None
-    stale = await _turn(agent, factory, user_id, "yes", conversation_id=conv_id)
-    assert stale["order"] is None and not stale["tool_trace"]
-    await _turn(agent, factory, user_id, "preview order", conversation_id=conv_id)
-    placed = await _turn(agent, factory, user_id, "yes", conversation_id=conv_id)
-    assert placed["order"]
+    # AGENT-02: informational turn does not discard an unexpired matching preview.
+    confirmed = await _turn(agent, factory, user_id, "yes", conversation_id=conv_id)
+    assert confirmed["order"] is not None and confirmed["order"]["status"] == "PLACED"
 
 
 @pytest.mark.asyncio
@@ -323,24 +333,84 @@ async def test_warnings_are_actionable_in_the_same_conversation(workspace_db, mo
 
 
 @pytest.mark.asyncio
-async def test_fifth_turn_is_allowed_and_sixth_is_blocked_before_tools(workspace_db, monkeypatch):
-    factory, user_id, _, _ = workspace_db
+async def test_eight_quantity_edits_and_checkout_share_one_chat(workspace_db, monkeypatch):
+    factory, user_id, _, dish_id = workspace_db
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
     agent = genie.GenieAgent(ScriptedRouter())
-    first = await _turn(agent, factory, user_id, "I'm hungry")
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
+    first = await _turn(agent, factory, user_id, "preview my cart")
     cid = first["conversation_id"]
-    for number in range(2, 6):
-        result = await _turn(agent, factory, user_id, "I'm hungry", conversation_id=cid,
+    for number in range(2, 10):
+        quantity = number % 2 + 1
+        message = "do kar do" if number == 3 else f"make it {quantity}"
+        result = await _turn(agent, factory, user_id, message, conversation_id=cid,
                              voice_mode=number == 3)
         assert result["turn_number"] == number
-        assert result["clarification"]
-    sixth = await _turn(agent, factory, user_id, "yes", conversation_id=cid)
-    assert sixth["turn_limit_reached"]
-    assert not sixth["tool_trace"]
-    assert sixth["order"] is None
+        assert result["preview"]["cart"]["items"][0]["quantity"] == quantity
+        assert result["routing"]["llm_calls"] == 0
+    approved = await _turn(agent, factory, user_id, "haan kar do", conversation_id=cid)
+    assert approved["order"]["items"][0]["quantity"] == 2
     fresh = await _turn(agent, factory, user_id, "I'm hungry")
     assert fresh["conversation_id"] != cid
     assert fresh["turn_number"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declaration", [
+    "I have a peanut allergy, please remember that", "I can't eat peanuts",
+    "मूंगफली से एलर्जी", "nut allergy",
+])
+async def test_chat_allergen_survives_without_client_history(workspace_db, monkeypatch, declaration):
+    factory, user_id, restaurant_id, _ = workspace_db
+    async with factory() as db:
+        db.add(Dish(id="tagged-rice", name="Lemon Rice", restaurant_id=restaurant_id, price=100, allergens=["peanut"]))
+        await db.commit()
+    router = ScriptedRouter()
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
+    agent = genie.GenieAgent(router)
+    first = await _turn(agent, factory, user_id, declaration)
+    conv = first["conversation_id"]
+    for _ in range(6):
+        await _turn(agent, factory, user_id, "I'm hungry", conversation_id=conv)
+    router.next_call = ("add_to_cart", {"dish_id": "tagged-rice"})
+    attempted = await _turn(agent, factory, user_id, "Add Lemon Rice", conversation_id=conv)
+    assert attempted["preview"] is None
+    blocks = [row["error_code"] for row in attempted["tool_trace"]]
+    assert "ALLERGEN_BLOCK" in blocks
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert not (await service.view_cart(db, user)).cart.items
+
+
+@pytest.mark.asyncio
+async def test_unresolved_allergy_blocks_a_later_mutation(workspace_db, monkeypatch):
+    factory, user_id, _, dish_id = workspace_db
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
+    first = await _turn(agent, factory, user_id, "I have an allergy")
+    assert first["clarification"]
+    router.next_call = ("add_to_cart", {"dish_id": dish_id})
+    second = await _turn(agent, factory, user_id, "Add paneer meal", conversation_id=first["conversation_id"])
+    assert second["clarification"] and not second["tool_trace"]
+
+
+@pytest.mark.asyncio
+async def test_yes_to_catalog_suggestion_previews_before_checkout(workspace_db, monkeypatch):
+    factory, user_id, _, dish_id = workspace_db
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: CatalogMCP(user_id, factory))
+    router.next_call = ("search_restaurants", {"dish_query": "paneer meal", "only_open": True})
+    router.next_text = "Should I add the first one?"
+    suggestion = await _turn(agent, factory, user_id, "Suggest paneer meal")
+    assert "Would you like me to add Paneer meal" in suggestion["reply"]
+    assert suggestion["preview"] is None
+    accepted = await _turn(agent, factory, user_id, "yes please", conversation_id=suggestion["conversation_id"])
+    assert accepted["preview"]["cart"]["items"][0]["dish_id"] == dish_id
+    assert accepted["order"] is None
 
 
 @pytest.mark.asyncio
@@ -440,3 +510,16 @@ async def test_no_match_explains_jain_diet_exclusion_and_unseeded_city(workspace
     assert pod["reply"].startswith(genie.NO_MATCH_PREFIX)
     assert "Podanur" in pod["reply"] and "Bengaluru" in pod["reply"]
     assert pod["preview"] is None and pod["order"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_match_names_allergy_when_requested_cuisine_is_missing(workspace_db, monkeypatch):
+    factory, user_id, _, _ = workspace_db
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: CatalogMCP(user_id, factory))
+    result = await _turn(genie.GenieAgent(ScriptedRouter()), factory, user_id,
+                         "chinese food, I am allergic to soy")
+
+    assert result["reply"].startswith(genie.NO_MATCH_PREFIX)
+    assert "allergy exclusions (soy)" in result["reply"]
+    assert result["preview"] is None and result["order"] is None
+    assert all(call["tool"] != "add_to_cart" for call in result["tool_trace"])

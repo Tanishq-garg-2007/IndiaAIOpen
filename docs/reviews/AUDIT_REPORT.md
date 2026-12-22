@@ -1,3 +1,5 @@
+> Historical internal review. Findings and scores describe the reviewed snapshot.
+
 # Twiggy AI Commerce — Phase 0 Audit Report
 
 **Generated:** 2026-12-21  

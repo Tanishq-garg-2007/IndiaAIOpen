@@ -284,7 +284,8 @@ async def test_high_value_gate_preserves_token_until_reconfirmed(db_session: Asy
     second_try = await commerce_service.place_order(
         db_session,
         user,
-        PlaceOrderInput(confirmation_id=preview.confirmation_id, high_value_confirmed=True),
+        PlaceOrderInput(confirmation_id=preview.confirmation_id, high_value_confirmed=True,
+                        reconfirmation_id=first_try.error.details["reconfirmation_id"]),
     )
     assert second_try.ok is True and second_try.order is not None
     assert second_try.order.total > 2000.0
@@ -299,10 +300,13 @@ async def test_budget_cap_rejects_over_budget_cart(db_session: AsyncSession):
     _rest, dish = await _find_open_restaurant_with_dish(
         db_session, lambda d: d.is_veg and float(d.price) >= 150.0
     )
-    out = await commerce_service.add_to_cart(db_session, user, AddToCartInput(dish_id=dish.id))
-    assert not out.ok and out.error and out.error.code == "BUDGET_WARNING"
-    assert out.error.details["max_total"] == 100.0
+    dish_id = dish.id
+    explicit = await commerce_service.add_to_cart(db_session, user, AddToCartInput(dish_id=dish_id, max_total=100.0))
+    assert not explicit.ok and explicit.error and explicit.error.code == "BUDGET_WARNING"
+    assert explicit.error.details["max_total"] == 100.0
     assert not (await commerce_service.view_cart(db_session, user)).cart.items
+    out = await commerce_service.add_to_cart(db_session, user, AddToCartInput(dish_id=dish_id))
+    assert out.ok and out.warning is not None and "exceeds your budget" in out.warning
 
 
 # ---------------------------------------------------------------------------

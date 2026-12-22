@@ -87,8 +87,21 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+SCHEMA_VERSION = 1
+
+
 async def init_db() -> None:
     def _create_and_migrate(sync_conn: Any) -> None:
+        # Hold one transaction lock for this app's release migration on PostgreSQL.
+        if sync_conn.dialect.name == "postgresql":
+            sync_conn.execute(text("SELECT pg_advisory_xact_lock(165407321)"))
+        sync_conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS twiggy_schema_migrations (version INTEGER PRIMARY KEY)"
+        ))
+        if sync_conn.execute(text(
+            "SELECT 1 FROM twiggy_schema_migrations WHERE version = :version"
+        ), {"version": SCHEMA_VERSION}).scalar():
+            return
         Base.metadata.create_all(sync_conn)
         inspector = inspect(sync_conn)
         user_columns = {column["name"] for column in inspector.get_columns("users")}
@@ -96,12 +109,19 @@ async def init_db() -> None:
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_max_total FLOAT"))
         if "cart_restrictions" not in user_columns:
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_restrictions JSON"))
-        if "checkout_offer" not in {column["name"] for column in inspector.get_columns("chat_conversations")}:
+        chat_columns = {column["name"] for column in inspector.get_columns("chat_conversations")}
+        if "checkout_offer" not in chat_columns:
             sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN checkout_offer JSON"))
+        if "safety_preferences" not in chat_columns:
+            sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN safety_preferences JSON"))
+        if "open_hours" not in {column["name"] for column in inspector.get_columns("restaurants")}:
+            sync_conn.execute(text("ALTER TABLE restaurants ADD COLUMN open_hours VARCHAR(64)"))
         if inspector.has_table("confirmation_tokens"):
             cols = {c["name"] for c in inspector.get_columns("confirmation_tokens")}
             if "checkout_policy" not in cols:
                 sync_conn.execute(text("ALTER TABLE confirmation_tokens ADD COLUMN checkout_policy JSON"))
+            if "reconfirmation_id" not in cols:
+                sync_conn.execute(text("ALTER TABLE confirmation_tokens ADD COLUMN reconfirmation_id VARCHAR(36)"))
             if "delivery_address" not in cols:
                 sync_conn.execute(
                     text("ALTER TABLE confirmation_tokens ADD COLUMN delivery_address VARCHAR(500)")
@@ -110,6 +130,18 @@ async def init_db() -> None:
                 sync_conn.execute(
                     text("ALTER TABLE confirmation_tokens ADD COLUMN reconfirmation_requested BOOLEAN NOT NULL DEFAULT FALSE")
                 )
+        sync_conn.execute(text("INSERT INTO twiggy_schema_migrations(version) VALUES (:version)"),
+                          {"version": SCHEMA_VERSION})
 
     async with engine.begin() as conn:
         await conn.run_sync(_create_and_migrate)
+
+
+async def verify_database_schema() -> None:
+    async with engine.connect() as conn:
+        exists = await conn.run_sync(lambda sync_conn: inspect(sync_conn).has_table("twiggy_schema_migrations"))
+        if not exists:
+            raise RuntimeError("Run python -m app.db.migrate before starting the production server.")
+        version = await conn.scalar(text("SELECT max(version) FROM twiggy_schema_migrations"))
+        if version != SCHEMA_VERSION:
+            raise RuntimeError("The database schema does not match this release.")

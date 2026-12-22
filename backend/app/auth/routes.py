@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import uuid
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
@@ -18,9 +19,11 @@ from app.auth.security import (
     user_to_profile,
     verify_password,
 )
+from app.auth.rate_limit import ip_limit
 from app.config import get_settings
 from app.db.models import User
 from app.db.session import get_db
+from app.commerce.cart import _invalidate_previews
 from app.guardrails.safety import normalize_allergens as _canonical_allergens
 from app.schemas.contracts import (
     AuthResponse,
@@ -38,17 +41,24 @@ router = APIRouter(prefix="/api", tags=["auth"])
 
 
 def _normalize_allergens(items: list[str]) -> list[str]:
-    return sorted(_canonical_allergens(items))
+    entries = [
+        part.strip()
+        for item in items
+        for part in re.split(r"\s+(?:and|or)\s+|[,/&]", item, flags=re.I)
+        if part.strip()
+    ]
+    return sorted(_canonical_allergens(entries))
 
 
 def _city_coords(city: str) -> tuple[float, float]:
     for key, coords in CITY_COORDS.items():
         if key.lower() == city.strip().lower():
             return coords
-    return CITY_COORDS["Bengaluru"]
+    raise HTTPException(status_code=422, detail="Twiggy does not serve the requested city.")
 
 
-@router.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(ip_limit("signup", 24))])
 async def signup(payload: SignupRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
     if (payload.lat is None) != (payload.lng is None):
         raise HTTPException(status_code=422, detail="Provide both latitude and longitude for the delivery location.")
@@ -86,7 +96,7 @@ async def signup(payload: SignupRequest, db: AsyncSession = Depends(get_db)) -> 
     return AuthResponse(token=token, user=user_to_profile(user))
 
 
-@router.post("/auth/login", response_model=AuthResponse)
+@router.post("/auth/login", response_model=AuthResponse, dependencies=[Depends(ip_limit("login", 12))])
 async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
     email = payload.email.strip().lower()
     result = await db.execute(select(User).where(User.email == email))
@@ -111,18 +121,31 @@ async def update_profile(
 ) -> UserProfile:
     if (payload.lat is None) != (payload.lng is None):
         raise HTTPException(status_code=422, detail="Provide both latitude and longitude for the delivery location.")
-    prior_location = (current_user.city, current_user.address)
+    prior_state = (
+        current_user.city,
+        current_user.address,
+        current_user.lat,
+        current_user.lng,
+        current_user.diet,
+        tuple(current_user.allergens or []),
+        current_user.budget,
+    )
     if payload.name is not None:
         current_user.name = payload.name.strip() or current_user.name
     if payload.city is not None:
         raw_city = payload.city.strip()
         if raw_city:
-            current_user.city = normalize_city(raw_city)
+            city = normalize_city(raw_city)
+            _city_coords(city)
+            current_user.city = city
     if payload.address is not None:
-        current_user.address = payload.address.strip()
+        cleaned_address = payload.address.strip()
+        if not cleaned_address:
+            raise HTTPException(status_code=422, detail="Delivery address cannot be empty.")
+        current_user.address = cleaned_address
     if payload.lat is not None and payload.lng is not None:
         current_user.lat, current_user.lng = payload.lat, payload.lng
-    elif prior_location != (current_user.city, current_user.address):
+    elif (prior_state[0], prior_state[1]) != (current_user.city, current_user.address):
         # An edited address without a map pin falls back to a city-level estimate.
         current_user.lat, current_user.lng = _city_coords(current_user.city)
     if payload.diet is not None:
@@ -132,12 +155,24 @@ async def update_profile(
     if payload.budget is not None:
         current_user.budget = payload.budget
 
+    new_state = (
+        current_user.city,
+        current_user.address,
+        current_user.lat,
+        current_user.lng,
+        current_user.diet,
+        tuple(current_user.allergens or []),
+        current_user.budget,
+    )
+    if new_state != prior_state:
+        await _invalidate_previews(db, current_user)
+
     await db.commit()
     await db.refresh(current_user)
     return user_to_profile(current_user)
 
 
-@router.post("/eval/token", response_model=EvalTokenResponse)
+@router.post("/eval/token", response_model=EvalTokenResponse, dependencies=[Depends(ip_limit("eval", 300))])
 async def issue_eval_token(
     payload: EvalTokenRequest,
     db: AsyncSession = Depends(get_db),

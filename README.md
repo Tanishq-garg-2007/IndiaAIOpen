@@ -2,7 +2,7 @@
 
 Production-oriented food-ordering AI backend combining an authenticated **Streamable HTTP MCP server** (`/mcp`), a deterministic **code-level guardrail layer**, the **Genie ReAct agent** (Groq -> Gemini/Gemma -> OpenRouter failover), **Sarvam AI Hinglish speech-to-speech**, and **group/contextual ordering**.
 
-The offline suite passes 130 tests. A local Streamable HTTP smoke test used the official Python MCP SDK to discover all eight typed tools, verify the confirmation gate, and track a test order through delivery.
+The project includes backend regressions, an official SDK smoke path and a browser checkout test.
 
 ## Live Deployments & Deployment Configs
 
@@ -10,11 +10,15 @@ Deployment manifests are ready in the repo:
 - **Backend + `/mcp` (Render / Docker):** [Dockerfile](Dockerfile), [render.yaml](render.yaml), [backend/requirements.txt](backend/requirements.txt)
 - **Frontend (Vercel SPA with `/group/:code` rewrite):** [vercel.json](vercel.json) (repo root) and [frontend/vercel.json](frontend/vercel.json) (`frontend/` root directory)
 
-| Service | Local URL | Live URL (Set After Deploy) |
+| Service | Local URL | Live verification |
 | --- | --- | --- |
-| Frontend (React + Vite) | `http://localhost:5173` | *`<VERCEL_URL>`* |
-| Backend API (FastAPI) | `http://localhost:8000` | *`<RENDER_URL>`* |
-| Remote MCP Endpoint | `http://localhost:8000/mcp` | *`<RENDER_URL>/mcp`* |
+| Frontend (React + Vite) | `http://localhost:5173` | Pending |
+| Backend API (FastAPI) | `http://localhost:8000` | Pending |
+| Remote MCP Endpoint | `http://localhost:8000/mcp` | Pending |
+
+For judging, import the Render Blueprint in the intended workspace. It provisions a separate PostgreSQL database, generates a signing secret and enables eval-token issuance for the judge service. Render runs the versioned migration before starting Uvicorn. Deploy the Vercel frontend with `VITE_API_BASE_URL` set to the Render HTTPS URL, and set `CORS_ORIGINS` to the Vercel HTTPS origin. Verify `/health`, mint a token and run a real client through `/mcp` before filling in the live URLs. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
+
+Run `python scripts/smoke_mcp.py https://your-judge-backend.example` against the judge service after deployment. It mints a fresh eval token and calls all eight tools over Streamable HTTP with the official SDK, including placing and canceling a simulated order.
 
 ## Quickstart
 
@@ -55,9 +59,12 @@ Fill in the keys you plan to use:
 | `MCP_IN_PROCESS` | No | `true` (Genie calls Bearer-authenticated `/mcp` via ASGI transport without public hairpin) |
 | `CORS_ORIGINS` | No | `http://localhost:5173,http://localhost:3000` |
 | `SIMULATOR_STEP_SECONDS` | No | `4.0` (order status progression speed) |
+| `ENFORCE_OPEN_HOURS` | No | `false` for repeatable judging using the dataset's `is_open` snapshot. Set `true` to also enforce listed hours in IST. |
 | `HIGH_VALUE_THRESHOLD_INR` | No | `2000.0` (extra re-confirmation threshold) |
 | `CONFIRMATION_TTL_SECONDS` | No | `300` (single-use token expiry) |
 | `USD_TO_INR` | No | `84.0` (INR cost estimation rate) |
+
+Signup, login, demo tokens, chat and voice are rate limited per service process. Chat and voice also apply account limits. The public judge token limit allows 80 fresh profiles per minute per IP.
 
 ### 3. Seed & run server
 
@@ -109,8 +116,11 @@ All 8 commerce tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_car
 - The saved profile budget is the maximum checkout total, including delivery and tax. A lower `max_total` on a successful cart edit or preview stays with that cart until it is emptied or ordered. `budget_override` on `preview_order` can tighten this limit. To raise the saved budget, update the profile.
 - Explicit diet, allergen exclusions, and ETA limits also stay with the active cart. Checkout rechecks them alongside the current profile and the approved preview's billed cap. If the delivery location changes or ETA would exceed the displayed quote, request a new preview. Delivery uses the saved profile address and coordinates. An address edit without coordinates uses a city-level estimate, and an address supplied to preview must match the saved address.
 - `search_restaurants` accepts `quantity` and `max_total` for billed-total filtering. `max_price` filters the unit price. MCP menus use the saved diet and allergen profile. Both catalog tools omit free-text descriptions from the MCP response.
-- Show the full preview and obtain explicit consent for that preview before calling `place_order`. An order above ₹2,000 requires a separate confirmation. Call first with `high_value_confirmed: false`, show the challenge, and wait for the user's second confirmation before sending `high_value_confirmed: true` with the same ID. An early `true` leaves the preview awaiting its initial confirmation.
+- Show the full preview and obtain explicit consent for that preview before calling `place_order`. An order above ₹2,000 requires a separate confirmation. Call first with `high_value_confirmed: false`; after the user approves again, send `high_value_confirmed: true`, the original `confirmation_id`, and the challenge's `reconfirmation_id`. The server verifies that both IDs belong to the same current checkout. External clients are responsible for obtaining human consent.
+- Business failures return typed `ok: false` payloads. Invalid tool inputs and protocol errors are reported by the MCP SDK at the protocol layer.
 - Genie accepts an affirmative only against the active offer from the immediately preceding turn in that same chat. The cart sidebar asks Genie for the preview so its confirmation button and spoken or typed assent follow the same rule. Start a new preview if a chat changes, another tab refreshes the preview, or the cart or location changes.
+- Chats can continue beyond five messages. The model receives a bounded recent history, while the server retains allergies, diet and pending actions for the conversation.
+- Opening hours can be enabled in IST. Orders may only use a restaurant in the profile city. The order simulator resumes pending orders from their last recorded status after restart.
 
 ### MCP Inspector
 
@@ -145,7 +155,9 @@ python scripts/verify_dataset.py
 npm --prefix frontend run build
 ```
 
-The latest local check recorded **130 passed in 79.59 s** and a successful TypeScript and Vite build. The official dataset contains **120 restaurants and 3,000 dishes**. The dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
+For the browser checkout regression, install the frontend's Playwright Chromium driver with `cd frontend; npx playwright install chromium`, then run `npm run test:e2e` there. To select a local Python virtual environment, set `TWIGGY_PYTHON` to its interpreter. CI also runs the browser checkout against a disposable PostgreSQL service.
+
+The latest local checks recorded **171 backend tests passed**, **one Playwright checkout test passed**, and a successful TypeScript and Vite build. The official dataset contains **120 restaurants and 3,000 dishes**. The dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
 
 The suite covers user isolation, typed MCP schemas, diet and allergen blocks, closed restaurants, cart edits and swaps, budget and ETA controls, preview expiry and invalidation, high-value reconfirmation, and the simulator. The local SDK smoke test placed a ₹136.60 order with a 28-minute displayed ETA after an unconfirmed placement attempt was rejected.
 
@@ -155,16 +167,28 @@ Configure at least one provider key in `.env`. This PowerShell example uses a se
 
 ```powershell
 $env:DATABASE_URL = 'sqlite+aiosqlite:///./.twiggy-groq-gemma-benchmark.db'
-$results = Join-Path $env:TEMP 'twiggy-groq-gemma-40-results.json'
+$results = Join-Path $env:TEMP 'twiggy-current-40-results.json'
 python -X utf8 evals/run_evals.py --intents data/intents.json --limit 40 --providers groq --delay-seconds 2 --in-process --out $results
 if ($LASTEXITCODE -eq 0) {
-    Copy-Item -LiteralPath $results -Destination 'evals/groq-gemma-40-results.json'
+    Copy-Item -LiteralPath $results -Destination 'evals/current-results.json'
 }
 ```
 
-Use `--intents evals/intents.json` for the multi-turn regression set. Use a fresh output file after changing the implementation. `--resume` reuses completed non-error entries from a matching dataset and run mode.
+Use `--intents evals/intents.json` for multi-turn and allergy regressions. The runner uses an isolated temporary SQLite database in-process unless `DATABASE_URL` is explicitly exported. Without `--out` it saves a new timestamped artifact. Resume validates code, catalog, scorer and model configuration; remote resume also requires `--build-id`.
 
-### Measured results
+Scorer v3 sends test consent only after a valid official ordering preview and checks the stored order. Reports separate successful model responses and catalog recovery. If the requested provider never responds, the run exits nonzero and records diagnostic metrics without a live headline score.
+
+### Current official run
+
+| Run | Task success | Verified orders | Observed constraint violations | Tools per intent | Mean latency | P95 latency | Estimated cost per turn |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Groq-first, all 40 official intents, scorer v3](evals/current-results.json) | **32/40 (80%)** | **15** | **0** | 2.33 | 0.65 s | 2.33 s | ₹0.0087 |
+
+The run completed on December 22, 2026, from the local working tree based on commit `73cb5ae`. Groq Qwen 3.8 27B answered 8 model turns and Gemini 3 Flash Preview answered 7. Four provider rate-limit responses were recorded, with zero terminal turn errors and zero catalog recoveries counted as successes. Violation checks covered tool calls, cart state, previews and stored orders in these 40 cases.
+
+Genie handled all eight catalog or budget no-match cases (1, 5, 6, 15, 20, 22, 29, 34) by reporting no match and leaving checkout untouched. The official expectations require a checkout preview for these cases, so they account for all eight misses. The five soy-allergy refusals (10, 17, 24, 31, 38) passed after Genie named the exclusion in its no-match reply. All six clarification cases passed.
+
+### Historical results (scorer v2 or earlier)
 
 | Gemini-first run | Task success | Errored turns | Observed constraint violations | Tools per intent | Mean latency | P95 latency | Estimated cost per turn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -174,6 +198,7 @@ Use `--intents evals/intents.json` for the multi-turn regression set. Use a fres
 | [Full official benchmark](evals/official-40-results.json) | **33/40 (82.5%)** | **0** | **0** | **1.62** | **1.45 s** | **4.89 s** | **₹0.0010** |
 | [Checkout guardrails rerun](evals/checkout-guardrails-40-results.json) | **32/40 (80%)** | **0** | **0** | **1.57** | **3.57 s** | **16.89 s** | **₹0.0031** |
 | [No-match rerun](evals/no-match-official-40-results.json) | **30/40 (75%)** | **0** | **0** | **2.00** | **4.36 s** | **19.34 s** | **₹0.0016** |
+| [Default-Groq rerun](evals/default-groq-40-results.json) | **30/40 (75%)** | **0** | **0** | **2.00** | **1.38 s** | **3.52 s** | **₹0.0102** |
 
 The 25-intent runs use the same first 25 official intents. The full run uses all 40. Each run goes through Genie and the authenticated MCP tools. Ordering tasks must produce the expected checkout preview to pass. Turn errors and missing previews count as failures. Latency measures complete chat requests, including tool calls. Cost is an estimate from provider usage.
 
@@ -185,7 +210,7 @@ The full run reproduced **20/25** on intents 1–25 and passed **13/15** on inte
 
 The checkout rerun used the same 40 intents and scoring version. The only changed outcome was intent 22, two chicken biryanis in Hyderabad. The cheapest available pair totalled ₹518.80 with tax and delivery, above the test account's ₹500 cap. The scorer counted the missing preview as a failure. The database audit found zero over-budget totals across the 40 test accounts and 15 nonempty carts. Provider routing recorded 22 rate-limit responses, 10 HTTP 503 responses, and five timeouts. Eight turns recovered through catalog selection and all 40 completed.
 
-### Latest rerun and no-match audit
+### Historical no-match audit
 
 The rerun used all 40 official intents and the same scoring rules as the checkout rerun. Genie passed **30/40 (75%)** and **6/6 clarification cases**, with zero turn errors and zero observed constraint violations. The run made 15 model calls and used catalog recovery for 11 intents.
 
@@ -195,7 +220,7 @@ Intents 17 and 31 were the only changes from the previous 32/40 run. Both asked 
 
 ### Earlier benchmark results
 
-The benchmark drawer displays the [25-intent routing audit](evals/verified-live-results.json). [evals/results.json](evals/results.json) contains an earlier run under the previous scoring rules.
+The benchmark drawer displays `evals/current-results.json` when a validated run is published. Otherwise it labels the [default-Groq artifact](evals/default-groq-40-results.json) as historical. That run recorded GPT OSS 120B and Gemini 3 Flash Preview responses. [evals/results.json](evals/results.json) contains an earlier run under previous scoring rules.
 
 ### Failure analysis for the 33/40 baseline
 

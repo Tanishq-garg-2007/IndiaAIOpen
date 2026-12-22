@@ -193,6 +193,9 @@ export function BenchmarkDrawer({ open, onClose, latestTelemetry }: BenchmarkDra
             </h3>
             {benchmarks?.available ? (
               <>
+              {benchmarks.historical === true && (
+                <p className="mb-2 text-xs text-stone-500">Historical benchmark from an earlier build or scorer.</p>
+              )}
               {resultsObject && evaluationMetrics.some((key) => key in resultsObject) && (
                 <div className="mb-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                   {evaluationMetrics.filter((key) => key in resultsObject).map((key) => (
@@ -236,7 +239,7 @@ export function BenchmarkDrawer({ open, onClose, latestTelemetry }: BenchmarkDra
               </>
             ) : (
               <div className="rounded-xl border border-dashed border-stone-200 p-4 text-xs text-stone-500">
-                No benchmark results yet. Run the eval harness to populate <code>evals/verified-live-results.json</code>.
+                No benchmark results yet. Publish a verified run at <code>evals/current-results.json</code>.
               </div>
             )}
           </section>
