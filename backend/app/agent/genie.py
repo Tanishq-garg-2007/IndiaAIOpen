@@ -75,6 +75,13 @@ logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 6
 HISTORY_MESSAGES = 8
 _PREVIEW_REQUEST_RE = re.compile(r"preview (?:my |the )?(?:cart|order)[.!]?", re.I)
+_ADD_OFFER_RE = re.compile(
+    r"(?:would you like|should i|shall i|want me to).*\badd\b"
+    r"|(?:डाल|जोड़|रख|ऐड|\badd\b)\s*(?:कर\s*)?(?:दूँ|दूं|करूँ|करूं|दें)"
+    r"|\b(?:daal|dal|add|rakh)\s+(?:kar\s+)?(?:du+n?|doo+n?|dun|karu+n?)\b",
+    re.I,
+)
+_HINDI_SCRIPT_RE = re.compile(r"[\u0900-\u097f]")
 MAX_RESTAURANTS_CONTEXT = 5
 MAX_MENU_DISHES_CONTEXT = 8
 
@@ -722,7 +729,7 @@ class GenieAgent:
                             single_request = original
                             break
         live_cart_state: dict[str, Any] | None = None
-        suggested_dish: dict[str, Any] | None = None
+        suggested_dishes: dict[str, tuple[dict[str, Any], str]] = {}
         pending_add: tuple[dict[str, Any], str, str | None] | None = None
         turn_error: str | None = None
         error_kind: str | None = None
@@ -1272,10 +1279,11 @@ class GenieAgent:
                         tool_payload, trace_entry = await call_tool(exec_name, exec_args, tc.name if intercepted_note else None)
                         yield {"event": "tool_result", "data": trace_entry}
                         if exec_name == "search_restaurants":
-                            suggested_dish = next((
-                                dish for restaurant in tool_payload.get("restaurants", []) if restaurant.get("is_open")
-                                for dish in restaurant.get("matching_dishes", []) if dish.get("dish_id")
-                            ), suggested_dish)
+                            for restaurant in tool_payload.get("restaurants", [])[:MAX_RESTAURANTS_CONTEXT]:
+                                if restaurant.get("is_open"):
+                                    for dish in restaurant.get("matching_dishes", [])[:3]:
+                                        if dish.get("dish_id"):
+                                            suggested_dishes[dish["dish_id"]] = (dish, restaurant.get("name") or "")
                         if exec_name == "add_to_cart" and trace_entry["error_code"] == "CART_MISMATCH":
                             details = (tool_payload.get("error") or {}).get("details") or {}
                             if details.get("new_restaurant_id"):
@@ -1405,14 +1413,46 @@ class GenieAgent:
                     final_reply_parts.append(notice)
                     yield {"event": "token", "data": {"text": notice}}
 
-                if not pending_add and not cart_changed and not latest_preview and suggested_dish and any(
-                    re.search(r"(?:would you like|should i|shall i|want me to).*\badd\b", part, re.I)
-                    for part in final_reply_parts
-                ):
+                suggestion = " ".join(final_reply_parts)
+                if not pending_add and not cart_changed and not latest_preview and suggested_dishes and _ADD_OFFER_RE.search(suggestion):
+                    # Bind assent to the catalog option identified in the reply.
+                    options = list(suggested_dishes.values())
+                    named_restaurants = [
+                        option for option in options
+                        if option[1] and re.search(rf"(?<!\w){re.escape(option[1])}(?!\w)", suggestion, re.I)
+                    ]
+                    options = named_restaurants or options
+                    named_dishes = [
+                        option for option in options
+                        if option[0].get("name") and option[0]["name"].casefold() in suggestion.casefold()
+                    ]
+                    named_variants = [
+                        option for option in options
+                        if (variant := re.search(r"\(([^()]+)\)$", option[0].get("name") or ""))
+                        and re.search(rf"(?<!\w){re.escape(variant[1])}(?!\w)", suggestion, re.I)
+                    ]
+                    options = named_variants or named_dishes or options
+                    quoted_totals = {
+                        float(amount.replace(",", ""))
+                        for amount in re.findall(r"₹\s*(\d[\d,]*(?:\.\d{1,2})?)", suggestion)
+                    }
+                    priced_dishes = [option for option in options if option[0].get("estimated_total") in quoted_totals]
+                    suggested_dish, restaurant_name = (priced_dishes or options)[0]
                     name = sanitize_text(suggested_dish.get("name", ""))[0] or "the first matching dish"
+                    restaurant_name = sanitize_text(restaurant_name)[0]
+                    quantity = suggested_dish.get("quantity", 1)
+                    item = f"{quantity} × {name}" if quantity > 1 else name
+                    total = suggested_dish.get("estimated_total")
+                    price = f" (₹{total:.2f})" if total is not None else ""
+                    if _HINDI_SCRIPT_RE.search(suggestion):
+                        source = f"{restaurant_name} से " if restaurant_name else ""
+                        notice = f"क्या मैं {source}{item}{price} कार्ट में डाल दूँ?"
+                    else:
+                        source = f" from {restaurant_name}" if restaurant_name else ""
+                        notice = f"Would you like me to add {item}{source}{price}?"
                     pending_add = (
-                        {"dish_id": suggested_dish["dish_id"], "quantity": suggested_dish.get("quantity", 1), **request_constraints},
-                        f"Would you like me to add {name}?", None,
+                        {"dish_id": suggested_dish["dish_id"], "quantity": quantity, **request_constraints},
+                        notice, None,
                     )
                 if pending_add and not latest_preview:
                     add_args, notice, original_cart_hash = pending_add

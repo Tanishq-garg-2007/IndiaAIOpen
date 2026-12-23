@@ -403,18 +403,59 @@ async def test_unresolved_allergy_blocks_a_later_mutation(workspace_db, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_yes_to_catalog_suggestion_previews_before_checkout(workspace_db, monkeypatch):
+@pytest.mark.parametrize(
+    ("model_reply", "offer_text"),
+    [
+        ("Should I add the first one?", "Would you like me to add Paneer meal"),
+        ("Test Kitchen का Paneer meal मिल रहा है। इसे cart में डाल दूँ?", "कार्ट में डाल दूँ?"),
+    ],
+)
+async def test_yes_to_catalog_suggestion_previews_before_checkout(workspace_db, monkeypatch, model_reply, offer_text):
     factory, user_id, _, dish_id = workspace_db
     router = ScriptedRouter()
     agent = genie.GenieAgent(router)
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: CatalogMCP(user_id, factory))
     router.next_call = ("search_restaurants", {"dish_query": "paneer meal", "only_open": True})
-    router.next_text = "Should I add the first one?"
+    router.next_text = model_reply
     suggestion = await _turn(agent, factory, user_id, "Suggest paneer meal")
-    assert "Would you like me to add Paneer meal" in suggestion["reply"]
+    assert offer_text in suggestion["reply"]
     assert suggestion["preview"] is None
     accepted = await _turn(agent, factory, user_id, "yes please", conversation_id=suggestion["conversation_id"])
     assert accepted["preview"]["cart"]["items"][0]["dish_id"] == dish_id
+    assert accepted["order"] is None
+
+
+@pytest.mark.asyncio
+async def test_hindi_offer_accepts_the_named_restaurant_instead_of_the_first_search_result(workspace_db, monkeypatch):
+    factory, user_id, _, first_dish_id = workspace_db
+    async with factory() as db:
+        first_dish = await db.get(Dish, first_dish_id)
+        first_dish.price = 200
+        restaurant = Restaurant(id="dosa-co", name="Dosa Co 25", city="Bengaluru", cuisine="Indian",
+                                is_open=True, rating=3.6, lat=12.97, lng=77.59)
+        db.add_all([
+            restaurant,
+            Dish(id="regular-paneer", restaurant_id=restaurant.id,
+                 name="Paneer meal (Regular)", price=272, is_veg=True, in_stock=True),
+            Dish(id="special-paneer", restaurant_id=restaurant.id,
+                 name="Paneer meal (Special)", price=260, is_veg=True, in_stock=True),
+            Dish(id="plain-paneer", restaurant_id=restaurant.id,
+                 name="Paneer meal", price=250, is_veg=True, in_stock=True),
+        ])
+        await db.commit()
+
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: CatalogMCP(user_id, factory))
+    router.next_call = ("search_restaurants", {"dish_query": "paneer meal", "only_open": True})
+    router.next_text = "Paneer meal मिल रहा है। Dosa Co 25 का regular ₹302.50 total है। इसे cart में डाल दूँ?"
+    suggestion = await _turn(agent, factory, user_id, "₹500 के under एक पनीर बटर मसाला।", voice_mode=True)
+    assert "Dosa Co 25 से Paneer meal (Regular) (₹325.60) कार्ट में डाल दूँ?" in suggestion["reply"]
+
+    accepted = await _turn(agent, factory, user_id, "Yes", conversation_id=suggestion["conversation_id"])
+    assert [entry["tool"] for entry in accepted["tool_trace"]] == ["add_to_cart", "preview_order"]
+    assert accepted["preview"]["cart"]["items"][0]["dish_id"] == "regular-paneer"
+    assert accepted["preview"]["cart"]["total"] == 325.60
     assert accepted["order"] is None
 
 
