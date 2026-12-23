@@ -243,7 +243,7 @@ Intents 17 and 31 were the only changes from the previous 32/40 run. Both asked 
 
 ### Earlier benchmark results
 
-The benchmark drawer displays `evals/current-results.json` when a validated run is published. Otherwise it labels the [default-Groq artifact](evals/default-groq-40-results.json) as historical. That run recorded GPT OSS 120B and Gemini 3 Flash Preview responses. [evals/results.json](evals/results.json) contains an earlier run under previous scoring rules.
+The benchmark drawer displays the clean [official release comparison](evals/official-release-results.json) with both the Groq-selected run and the offline baseline. Earlier runs are labeled historical.
 
 ### Failure analysis for the 33/40 baseline
 

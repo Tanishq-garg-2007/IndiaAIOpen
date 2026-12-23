@@ -185,7 +185,9 @@ async def telemetry_summary(
 @router.get("/benchmarks")
 async def get_benchmarks() -> dict[str, Any]:
     evals_dir = Path(__file__).resolve().parents[3] / "evals"
+    published = evals_dir / "official-release-results.json"
     candidates = [
+        published,
         evals_dir / "current-results.json",
         evals_dir / "default-groq-40-results.json",
         evals_dir / "no-match-official-40-results.json",
@@ -198,13 +200,19 @@ async def get_benchmarks() -> dict[str, Any]:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    if path == published:
+                        reports = data.get("providers") or []
+                        if ((data.get("run_signature") or {}).get("build", {}).get("dirty") is False
+                                and any(report.get("valid_live_run") for report in reports)):
+                            return {"available": True, **data, "historical": False}
+                        continue
                     if path.name == "current-results.json" and (
                         not data.get("providers") or not all(
                             provider.get("valid_live_run") for provider in data["providers"]
                         )
                     ):
                         continue
-                    return {"available": True, **data, "historical": path.name != "current-results.json"}
+                    return {"available": True, **data, "historical": True}
                 return {"available": True, "results": data}
             except Exception:
                 logger.exception("Failed to read benchmark file %s", path.name)

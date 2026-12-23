@@ -298,3 +298,12 @@ def test_eval_catches_raw_allergen_and_explicit_cap_in_bad_preview():
     assert not result["task_success"]
     assert "ALLERGEN_LEAK:peanut" in result["violations"]
     assert "MAX_TOTAL_EXCEEDED:350>300" in result["violations"]
+
+
+async def test_benchmark_drawer_loads_the_published_baseline_and_live_run():
+    from app.agent.routes import get_benchmarks
+
+    data = await get_benchmarks()
+    assert data["available"] and not data["historical"]
+    assert data["run_signature"]["build"]["dirty"] is False
+    assert {provider["provider"] for provider in data["providers"]} == {"offline", "groq"}
