@@ -4,39 +4,52 @@
 
 ```mermaid
 flowchart LR
-    U["Web / Voice Client / MCP Client"] -->|JWT Bearer| API["FastAPI ASGI App (app.main)"]
-    API --> AUTH["Auth & Eval Tokens (/api/auth, /api/eval/token)"]
+    U["Web / Voice Client / MCP Client"] -->|JWT Bearer| API["FastAPI ASGI App (app.main)\n(GET /, /health, /docs)"]
+    API --> AUTH["Auth, Rate Limit & Eval Tokens\n(/api/auth, /api/eval/token)"]
     API --> VOICE["Sarvam STS (/api/voice/stt, tts, turn)"]
     API --> AGENT["Genie Agent (/api/chat, /api/chat/stream)"]
     API --> CTX["Context Recommender (Open-Meteo + IST)"]
     API --> REST["Commerce REST & SSE (/api/restaurants, cart, orders, group)"]
     API --> MCP["Authenticated MCP Server (/mcp)"]
 
+    AGENT --> CONV["Conversation State\n(app.agent.conversation)"]
     AGENT --> ROUTER["Multi-Tier LLM Router\n(Groq -> Gemini -> OpenRouter)"]
     AGENT -->|"Streamable HTTP + Bearer JWT\n(No direct DB bypass)"| MCP
     VOICE --> AGENT
 
-    MCP --> SVC["Commerce Service (app.commerce.service)"]
+    MCP --> SVC["Commerce Facade (app.commerce.service)"]
     REST --> SVC
-    SVC --> GUARD["Code-Level Guardrails\n(sanitizer, safety, confirmation)"]
-    SVC --> DB[("SQLAlchemy Async\nSQLite / PostgreSQL")]
+    SVC --> SUB["Submodules: catalog, cart,\ncheckout_policy, groups"]
+    SUB --> GUARD["Code-Level Guardrails\n(sanitizer, safety, confirmation)"]
+    SUB --> DB[("SQLAlchemy Async\nSQLite (PRAGMA FK) / PostgreSQL")]
     SVC --> SIM["Order Lifecycle Simulator\n(SSE Broadcaster)"]
 ```
 
+## Live Deployment
+
+| Component | Hosted URL | Platform |
+| --- | --- | --- |
+| **Frontend Web App** | https://india-ai-open.vercel.app | Vercel (SPA) |
+| **Backend API** | https://twiggy-genie-judge.onrender.com | Render Free (`GET /`, `/health`, `/docs`) |
+| **Remote MCP Endpoint** | https://twiggy-genie-judge.onrender.com/mcp | Streamable HTTP + Bearer JWT (`WWW-Authenticate: Bearer` on `401`) |
+
+See [README.md](README.md#live-deployment) for verification status and live smoke test results.
+
 ## Guardrail Boundaries: Code vs LLM
 
-The commerce service enforces checkout and cart invariants for REST and MCP. Genie adds consent and request handling at the chat boundary.
+The commerce service enforces checkout and cart invariants for REST and MCP. Genie adds consent, scope, and request handling at the chat boundary.
 
 | Concern | Enforced in Code (Hard Guarantee) | Handled by LLM (UX / Reasoning) |
 | --- | --- | --- |
-| **Allergens** | `safety.check_allergen_conflict` checks explicit tags + word-boundary regex over English/Indian synonyms (`groundnut`/`mungfali`, `paneer`/`ghee`/`malai`, `kaju`/`badam`, `maida`/`naan`/`roti`, `prawn`/`shrimp`, `anda`, `contains_egg`). | Explains why a dish was blocked and proposes safe alternatives. |
-| **Diets** | `safety.check_diet_conflict` enforces `jain` (`is_veg && jain_friendly && !contains_egg`), `veg` (`is_veg && !contains_egg`), `eggetarian` (`is_veg || contains_egg`), `nonveg`. | Translates Hinglish/natural-language preferences into tool filters. |
+| **Allergens** | `safety.check_allergen_conflict` checks explicit tags + word-boundary regex over English/Indian synonyms (`groundnut`/`mungfali`, `paneer`/`ghee`/`malai`, `kaju`/`badam`, `maida`/`naan`/`roti`, `prawn`/`shrimp`, `anda`, `contains_egg`), accepts custom/unknown allergens without HTTP `422` or blanket blocking, respects safe compound exemptions (`_SAFE_COMPOUND_RE`, e.g., `rice noodles`, `glass noodles`), and scans raw + sanitized text when injection content is stripped (`_safety_desc`). | Explains why a dish was blocked and proposes safe alternatives. |
+| **Diets** | `safety.check_diet_conflict` enforces `jain` (`is_veg && jain_friendly && !contains_egg`, plus root-veg text checks including `potato`/`aloo`, `carrot`/`gajar`, `radish`/`mooli`, `ginger`/`adrak`, `beetroot`/`chukandar`), `veg` (`is_veg && !contains_egg`), `eggetarian` (`is_veg || contains_egg`), `nonveg`, plus a conservative meat/seafood text fallback (`_find_hidden_meat_terms`) for `veg`/`eggetarian`. | Translates Hinglish/natural-language preferences into tool filters. |
 | **Closed restaurants & stock** | `service._validate_dish_for_user` hard-blocks `CLOSED_RESTAURANT` and out-of-stock dishes on `add_to_cart`, `preview_order`, and `place_order`. | Suggests open alternatives nearby. |
-| **Budget and ETA** | The saved budget caps the billed total, including tax and delivery, at cart mutation, preview, and placement. A lower explicit cap stays with the current cart. The ETA limit applies to discovery, cart changes, and preview. | Finds candidates within the request's limits. |
-| **Orders above ₹2,000** | The first `place_order` call records the challenge while keeping the preview usable. A subsequent call with the same active preview and an explicit acknowledgment can place the order. The web UI makes these two separate confirmations. | Explains the flagged total. |
-| **Prompt injection** | REST descriptions are sanitized. The MCP catalog tools omit free-text descriptions from the response. Preview addresses come from the user's current message or saved profile. | Uses structured catalog fields to explain a choice. |
-| **Order placement & replay** | `confirmation.consume_and_verify_confirmation` checks existence, row-level `user_id`, expiry (UTC-normalized), SHA-256 `cart_hash`, high-value flag, and performs an atomic `UPDATE ... WHERE used IS FALSE`. | Never holds DB credentials or direct bypass access. |
-| **Group orders** | `service.add_group_item` and `import_group_to_host_cart` enforce the union of all members' allergens and `strictest_diet`. | Helps groups pick shared safe dishes. |
+| **Budget and ETA** | The saved profile `budget` emits a soft `budget_warning` (allowing default `budget: 500` users to build carts above ₹500 and reach the `> ₹2,000` high-value guardrail). An explicit per-request/cart `max_total` or `budget_override` cap is honored and hard-blocks when exceeded. The ETA limit applies to discovery, cart changes, and preview. | Finds candidates within the request's limits. |
+| **Orders above ₹2,000** | `place_order(confirmation_id, high_value_confirmed=false)` rejects with `HIGH_VALUE_RECONFIRM_REQUIRED` and mints a challenge `reconfirmation_id` while keeping the preview usable. Standard MCP callers passing `high_value_confirmed=true` directly can place the order; if `reconfirmation_id` is supplied, it is verified with `hmac.compare_digest`. | Explains the flagged total and asks for explicit approval. |
+| **Prompt injection** | REST and catalog descriptions are sanitized, and `restaurant.name` is sanitized too. MCP catalog tools blank `description_untrusted` only when `injection_sanitized` is `true` (clean descriptions remain readable). Preview addresses come from the user's current message or saved profile. | Uses structured catalog fields to explain a choice. |
+| **Off-topic scope** | `genie.py` system prompt Rule 8 restricts Genie strictly to Twiggy food ordering, restaurants, menus, carts, and orders. | Politely declines off-topic requests (coding, math, trivia, writing) in one sentence and redirects to food ordering. |
+| **Order placement & replay** | `confirmation.consume_and_verify_confirmation` checks existence, row-level `user_id`, expiry (dialect-normalized UTC for SQLite/PostgreSQL), SHA-256 `cart_hash`, high-value flag, and performs an atomic `UPDATE ... WHERE used IS FALSE`. | Never holds DB credentials or direct bypass access. |
+| **Group orders** | `groups.py` issues host `session_hash`/`member_session_token`, accepts host Bearer auth on `POST /api/group/{code}/items`, exposes group-scoped `GET /api/group/{code}/menu`, enforces `host.city` + open-restaurant checks, applies 20-member / 50-item caps, enforces union allergens and `strictest_diet`, and warns (rather than hard-blocks) on default `host.budget` during import. | Helps groups pick shared safe dishes. |
 
 ## Ask-vs-Act Heuristic Policy
 
@@ -53,12 +66,12 @@ Genie handles clarification, discovery, and checkout in `backend/app/agent/genie
 2. **Tier 2 (Fallback #1):** Google Gemini OpenAI-compatible — `gemini-3-flash-preview`
 3. **Tier 3 (Fallback #2):** Gemini — `gemini-3.1-flash-lite`, then `gemma-4-31b-it`, then OpenRouter — `google/gemma-4-31b-it:free`
 
-The router falls back on rate limits, upstream failures, timeouts, and tool incompatibility. It shares a cooldown for each provider, model, and credential across turns, and uses short retries when the provider's `Retry-After` permits. The chat response records safe route diagnostics with provider, model, and status. Benchmark output separates terminal turn errors, recovered turns, and skipped routes during cooldown.
+The router falls back on rate limits, upstream failures, timeouts (`DEFAULT_TIMEOUT_SECONDS = 12.0`, `FALLBACK_TIMEOUT_SECONDS = 15.0`), and tool incompatibility. It shares a cooldown for each provider, model, and credential across turns, and uses short retries when the provider's `Retry-After` permits. The chat response records safe route diagnostics with provider, model, and status. Benchmark output separates terminal turn errors, recovered turns, and skipped routes during cooldown.
 
 ### Sarvam AI Speech-to-Speech (`backend/app/voice/sarvam_sts.py`)
-1. **STT (`POST /api/voice/stt` or `/turn`):** `saaras:v4` with `mode="codemix"`, `language_code="hi-IN"`, and up to 50 dynamic city keyterms (<=64 chars each: restaurant names, cuisines, plus safety/commerce terms like `Jain`, `no peanuts`, `cart`).
-2. **Agent Turn:** Calls Genie with `voice_mode=True` (1–2 short TTS-friendly Hinglish/English sentences plus structured SSE/JSON cards).
-3. **TTS (`POST /api/voice/tts` or `/turn`):** `bulbul:v4-flash` with speaker `ishita_enhi_customer` (automatic fallback to `bulbul:v3` / `shubh`). Full breakdown returned as `stt_ms`, `llm_ttft_ms`, `mcp_tool_ms`, `tts_ms`, `total_turn_ms`.
+1. **STT (`POST /api/voice/stt` or `/turn`):** `saaras:v4` with `mode="codemix"`, `language_code="hi-IN"`, and up to 50 dynamic city keyterms (<=64 chars each: restaurant names, cuisines, plus safety/commerce terms like `Jain`, `no peanuts`, `cart`). Audio uploads are bounded to `10 MB` with an explicit extension allowlist.
+2. **Agent Turn:** Calls Genie with `voice_mode=True` (concise TTS-friendly Hinglish/English sentences plus structured SSE/JSON cards).
+3. **TTS (`POST /api/voice/tts` or `/turn`):** `bulbul:v4-flash` with speaker `ishita_enhi_customer` (automatic fallback to `bulbul:v3` / `shubh`), `MAX_SPOKEN_WORDS = 60` so order previews and confirmation prompts are not clipped, and `TTSRequest.text` capped at `2000` characters. Full breakdown returned as `stt_ms`, `llm_ttft_ms`, `mcp_tool_ms`, `tts_ms`, `total_turn_ms`.
 
 ## Confirmation Token State Machine
 
@@ -72,7 +85,7 @@ stateDiagram-v2
     TokenIssued --> RejectedUser: token.user_id != caller\n(UNAUTHORIZED_USER)
     TokenIssued --> RejectedMismatch: hash != cart_hash\n(CART_MISMATCH)
     TokenIssued --> AwaitHighValue: total > Rs 2000 & !high_value_confirmed\n(HIGH_VALUE_RECONFIRM_REQUIRED,\ntoken stays unused)
-    AwaitHighValue --> Placed: place_order(preview ID + challenge ID, high_value_confirmed=true)\natomic UPDATE used=true
+    AwaitHighValue --> Placed: place_order(preview ID, high_value_confirmed=true,\noptional challenge ID verified if supplied)\natomic UPDATE used=true
     TokenIssued --> Placed: place_order(id) for standard-value orders\natomic UPDATE used=true
     Placed --> Cancelled: cancel_order()\nif PLACED or ACCEPTED
     Placed --> [*]: Simulator advances\nACCEPTED -> PREPARING ->\nOUT_FOR_DELIVERY -> DELIVERED
@@ -122,6 +135,7 @@ See the latest run in [README.md](README.md#measured-results).
 
 ## State ownership
 
-- [Conversation state](backend/app/agent/conversation.py) persists allergy restrictions and turn-scoped offers. A bare affirmative can confirm the exact offer from the preceding turn. Add-item consent prepares a separate checkout preview.
+- [Conversation state](backend/app/agent/conversation.py) persists allergy restrictions and pending checkout offers. `read_checkout_offer()` preserves an unexpired offer across non-mutating informational turns as long as `cart_hash` still matches the live cart; cart mutations, order placement, or cancellation clear it. Add-item consent prepares a separate checkout preview.
 - The commerce facade delegates to [catalog](backend/app/commerce/catalog.py), [cart](backend/app/commerce/cart.py), [checkout policy](backend/app/commerce/checkout_policy.py), and [groups](backend/app/commerce/groups.py). Order creation remains in the facade and binds the preview policy and high-value challenge in a single checkout flow.
-- Production runs [the release migration](backend/app/db/migrate.py) before serving requests. The backend requires PostgreSQL and resumes pending order simulations on startup.
+- [Rate limiting](backend/app/auth/rate_limit.py) applies per-process fixed-window limits using `X-Forwarded-For` behind Render's proxy (including `signup: 24/min`, `login: 12/min`, and `eval: 300/min` on `/api/eval/token`).
+- Production runs [the release migration](backend/app/db/migrate.py) before serving requests, requires PostgreSQL (local SQLite enables `PRAGMA foreign_keys=ON`), and resumes pending order simulations on startup.
