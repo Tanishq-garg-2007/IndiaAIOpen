@@ -155,7 +155,7 @@ def is_order_refusal(message: str) -> bool:
 
 def is_explicit_confirmation(message: str) -> bool:
     """Accept stand-alone affirmative replies and the explicit checkout button label."""
-    text = (message or "").strip().rstrip(".!").lower()
+    text = (message or "").strip().rstrip(".!।॥！").strip().lower()
     if not text or _NEGATION_RE.search(text) or _CART_MUTATION_RE.search(text):
         return False
     if text in (

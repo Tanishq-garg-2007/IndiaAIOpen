@@ -99,13 +99,13 @@ class ScriptedRouter:
 
 
 @pytest.mark.parametrize("message", [
-    "yes please", "yes, order it", "yes place it", "sure", "haan kar do", "confirm the order",
+    "yes please", "yes, order it", "yes place it", "sure", "haan kar do", "confirm the order", "हाँ।", "हां।",
 ])
 def test_grounded_assent_phrases_are_recognized(message):
     assert genie.is_explicit_confirmation(message)
 
 
-@pytest.mark.parametrize("message", ["yes but make it two", "no", "not yet", "haan mat karo", "yes?"])
+@pytest.mark.parametrize("message", ["yes but make it two", "no", "not yet", "haan mat karo", "yes?", "हाँ?"])
 def test_mutations_negations_and_questions_are_not_assent(message):
     assert not genie.is_explicit_confirmation(message)
 
