@@ -951,7 +951,14 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
 
 
 def _load_checkpoint(out_path: Path, run_signature: dict[str, Any]) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
@@ -1296,6 +1303,7 @@ async def main_async(args: argparse.Namespace) -> int:
         try:
             from unittest.mock import patch
             from app.commerce import helpers
+            from app.commerce.simulator import stop_order_simulations
             from app.db.session import AsyncSessionLocal, engine, init_db
             from app.main import app
             from app.mcp_server.server import mcp
@@ -1317,6 +1325,7 @@ async def main_async(args: argparse.Namespace) -> int:
             else:
                 os.environ["APP_BASE_URL"] = prev_app_base_url
             if "engine" in locals():
+                await stop_order_simulations()
                 await engine.dispose()
             if previous_database is None:
                 os.environ.pop("DATABASE_URL", None)

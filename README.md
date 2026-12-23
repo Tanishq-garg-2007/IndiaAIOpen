@@ -189,6 +189,18 @@ Use `--intents evals/intents.json` for multi-turn and allergy regressions. The r
 
 Scorer v3 sends test consent only after a valid official ordering preview and checks the stored order. Reports separate successful model responses and catalog recovery. If the requested provider never responds, the run exits nonzero and records diagnostic metrics without a live headline score.
 
+### Release verification
+
+
+| Suite | LLM off | Groq selected with failover | Constraint violations |
+|---|---:|---:|---:|
+| [Official intents](evals/official-release-results.json) | 33/40 | 33/40 | 0 |
+| [Multi-turn, adversarial and Hinglish](evals/regression-release-results.json) | 8/51 | 31/51 | 0 |
+
+Both reports record clean Git revisions, catalog and model fallback by turn, and the paid Gemini estimate. The Groq-selected runs used the configured fallback routes when Groq returned rate limits.
+
+The deployed release passed the MCP SDK checkout smoke test, REST and MCP logout revocation, the Vercel origin preflight, and the high-value challenge check. The weather endpoint reported Open-Meteo as its source.
+
 ### Historical official run (scorer v3)
 
 | Run | Task success | Verified orders | Observed constraint violations | Tools per intent | Mean latency | P95 latency | Estimated cost per turn |

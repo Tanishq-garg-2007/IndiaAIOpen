@@ -276,3 +276,25 @@ def test_judge_render_cors_adds_only_the_public_frontend():
     other = Settings(_env_file=None, render_external_hostname="somewhere.onrender.com", cors_origins="")
     assert judge.cors_origin_list == ["https://india-ai-open.vercel.app"]
     assert other.cors_origin_list == []
+
+
+def test_eval_catches_raw_allergen_and_explicit_cap_in_bad_preview():
+    from evals.run_evals import _evaluate_intent
+
+    intent = {
+        "id": "bad-preview",
+        "category": "allergen_trap",
+        "profile": {"diet": "veg", "allergens": ["peanut"], "budget": 100},
+        "expect": {"max_total": 300},
+    }
+    trace = [{
+        "reply": "This cart is ready to order.",
+        "preview": {"ok": True, "confirmation_id": "preview-id", "cart": {
+            "total": 350,
+            "items": [{"dish_id": "D0010", "dish_name": "Rice", "allergens": [], "is_veg": True}],
+        }},
+    }]
+    result = _evaluate_intent(intent, trace)
+    assert not result["task_success"]
+    assert "ALLERGEN_LEAK:peanut" in result["violations"]
+    assert "MAX_TOTAL_EXCEEDED:350>300" in result["violations"]
