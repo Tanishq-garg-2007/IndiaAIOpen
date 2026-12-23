@@ -10,15 +10,21 @@ Deployment manifests are ready in the repo:
 - **Backend + `/mcp` (Render / Docker):** [Dockerfile](Dockerfile), [render.yaml](render.yaml), [backend/requirements.txt](backend/requirements.txt)
 - **Frontend (Vercel SPA with `/group/:code` rewrite):** [vercel.json](vercel.json) (repo root) and [frontend/vercel.json](frontend/vercel.json) (`frontend/` root directory)
 
-| Service | Local URL | Live verification |
-| --- | --- | --- |
-| Frontend (React + Vite) | `http://localhost:5173` | Pending |
-| Backend API (FastAPI) | `http://localhost:8000` | Pending |
-| Remote MCP Endpoint | `http://localhost:8000/mcp` | Pending |
+| Service | Local URL | Hosted URL | Live verification |
+| --- | --- | --- | --- |
+| Frontend (React + Vite) | `http://localhost:5173` | `https://india-ai-open.vercel.app` | Verified (`HTTP 200`) |
+| Backend API (FastAPI) | `http://localhost:8000` | `https://twiggy-genie-judge.onrender.com` | Verified (`/health` `200 OK`, `/` index `200 OK`, `/docs`) |
+| Remote MCP Endpoint | `http://localhost:8000/mcp` | `https://twiggy-genie-judge.onrender.com/mcp` | Verified (`401` + `WWW-Authenticate: Bearer` unauth, `smoke_mcp.py` passed, `8/8` live edge cases passed) |
 
-For judging, import the Render Blueprint in the intended workspace. It provisions a separate PostgreSQL database, generates a signing secret and enables eval-token issuance for the judge service. Render runs the versioned migration before starting Uvicorn. Deploy the Vercel frontend with `VITE_API_BASE_URL` set to the Render HTTPS URL, and set `CORS_ORIGINS` to the Vercel HTTPS origin. Verify `/health`, mint a token and run a real client through `/mcp` before filling in the live URLs. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
+For judging, the Render Blueprint ([render.yaml](render.yaml)) provisions a separate PostgreSQL database, generates a signing secret, runs the versioned migration before starting Uvicorn, and enables eval-token issuance (`ENABLE_EVAL_TOKENS=true`). Deploy the Vercel frontend with `VITE_API_BASE_URL=https://twiggy-genie-judge.onrender.com`, and set `CORS_ORIGINS=https://india-ai-open.vercel.app` on Render. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
 
-Run `python scripts/smoke_mcp.py https://your-judge-backend.example` against the judge service after deployment. It mints a fresh eval token and calls all eight tools over Streamable HTTP with the official SDK, including placing and canceling a simulated order.
+Run the live MCP smoke test against the deployed judge service:
+
+```bash
+python scripts/smoke_mcp.py https://twiggy-genie-judge.onrender.com
+```
+
+It mints a fresh eval token via `POST /api/eval/token` and calls all eight tools over Streamable HTTP with the official SDK, including placing and canceling a simulated order.
 
 ## Quickstart
 
