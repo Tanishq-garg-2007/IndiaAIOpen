@@ -42,7 +42,9 @@ async def reserve_chat_turn(
         merged["exclude_allergens"] = sorted(allergens)
     if levels:
         merged["diet"] = strictest_diet(levels).value
-    if safety.get("needs_allergen") or (
+    if safety.get("clear_needs_allergen"):
+        merged.pop("needs_allergen", None)
+    elif safety.get("needs_allergen") or (
         previous.get("needs_allergen") and not (allergy_answer or safety.get("exclude_allergens"))
     ):
         merged["needs_allergen"] = True
@@ -53,6 +55,12 @@ async def reserve_chat_turn(
     conflict = None
     if safety_changed:
         await _invalidate_previews(db, user)
+        if corrections and isinstance(user.cart_restrictions, dict):
+            existing_alg = [
+                a for a in (user.cart_restrictions.get("allergens") or [])
+                if a not in corrections
+            ]
+            user.cart_restrictions = {**user.cart_restrictions, "allergens": existing_alg}
         cart = await _build_cart_state(db, user)
         if cart.items:
             diets = (DietType(merged["diet"]),) if merged.get("diet") else ()

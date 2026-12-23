@@ -265,7 +265,7 @@ async def add_to_cart(
 
     await db.flush()
     cart = await _build_cart_state(db, user)
-    explicit_limit = _lowest_limit(user.cart_max_total, params.max_total)
+    explicit_limit = float(params.max_total) if params.max_total is not None else user.cart_max_total
     budget = explicit_limit if explicit_limit is not None else float(user.budget)
     restrictions = _merge_cart_restrictions(
         user, (params.diet,) if params.diet else (), params.exclude_allergens, params.max_eta_min,

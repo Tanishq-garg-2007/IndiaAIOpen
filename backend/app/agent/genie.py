@@ -117,7 +117,11 @@ class GenieAgent:
         safety_text = _NO_ALLERGY_REPORT.sub("", _ALLERGY_CORRECTION.sub("", message))
         current_constraints = _request_constraints(safety_text, [])
         allergy_signal = bool(_ALLERGY_SIGNAL.search(safety_text))
-        if allergy_signal and not current_constraints.get("exclude_allergens"):
+        is_allergy_question = allergy_signal and message.strip().endswith("?") and not current_constraints.get("exclude_allergens")
+        is_allergy_dismissal = bool(re.search(r"\b(?:no\s+(?:new\s+|other\s+)?allerg\w*|none|skip|never\s*mind)\b", safety_text, re.I))
+        if is_allergy_dismissal or is_order_refusal(message) or _PREVIEW_REQUEST_RE.fullmatch(message.strip()):
+            current_constraints["clear_needs_allergen"] = True
+        elif allergy_signal and not is_allergy_question and not current_constraints.get("exclude_allergens"):
             current_constraints["needs_allergen"] = True
         short_answer = safety_text.strip(" .!?,").casefold()
         allergy_answer = normalize_allergens([short_answer]) if (
@@ -138,6 +142,17 @@ class GenieAgent:
             await session_memory.remember(db, user.id, conv_id, turn_number, message, reply, cart)
 
         unsupported = unknown_allergens(safety.get("exclude_allergens"))
+        if is_allergy_question:
+            profile_allergens = normalize_allergens([*(user.allergens or []), *(safety.get("exclude_allergens") or [])])
+            alg_text = ", ".join(sorted(profile_allergens)) if profile_allergens else "none"
+            reply = f"Your active diet is {user.diet} and your excluded allergens are: {alg_text}."
+            yield {"event": "token", "data": {"text": reply}}
+            await remember_turn(reply)
+            yield {"event": "done", "data": {
+                **conversation, "reply": reply, "tool_trace": [], "preview": None, "order": None,
+                "clarification": False,
+            }}
+            return
         if safety.pop("needs_allergen", False):
             reply = "Which ingredient are you allergic to? I need to verify it before adding anything."
             yield {"event": "token", "data": {"text": reply}}
@@ -147,6 +162,32 @@ class GenieAgent:
                 "clarification": True,
             }}
             return
+        if budget_match := re.fullmatch(
+            r"(?:please\s+)?(?:set|raise|increase|change|update|lower)\s+(?:my\s+)?(?:budget|limit|cap|max(?:imum)?(?:\s+total)?)\s+(?:to\s+)?(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d{1,2})?)[.!]?",
+            message.strip(), re.I,
+        ):
+            from app.commerce.cart import _build_cart_state, _invalidate_previews, _lock_cart
+            new_cap = round(float(budget_match[1].replace(",", "")), 2)
+            if new_cap > 0:
+                await _lock_cart(db, user)
+                user.cart_max_total = new_cap
+                cart = await _build_cart_state(db, user)
+                if cart.items and cart.total > new_cap:
+                    await _invalidate_previews(db, user)
+                await db.commit()
+                cart_dict = cart.model_dump(mode="json") if cart.items else None
+                reply = f"Updated your cart spending limit to ₹{new_cap:.2f}."
+                if cart.items:
+                    reply += f" Your current cart total is ₹{cart.total:.2f}."
+                    if cart.total > new_cap:
+                        reply += f" That exceeds your new ₹{new_cap:.2f} limit."
+                yield {"event": "token", "data": {"text": reply}}
+                await remember_turn(reply, cart_dict)
+                yield {"event": "done", "data": {
+                    **conversation, "reply": reply, "tool_trace": [], "preview": None, "order": None,
+                    "cart": cart_dict, "clarification": False,
+                }}
+                return
         remaining = _ALLERGY_ACKNOWLEDGEMENT.sub("", _ALLERGEN_REQUEST_RE.sub("", safety_text))
         has_food_request = bool(_FOOD_ACTION.search(remaining)) or any(
             word not in _FILLER_TOKENS for word in re.findall(r"[a-z]+", remaining.lower())

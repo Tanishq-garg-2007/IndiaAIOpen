@@ -66,6 +66,20 @@ async def recent_history(
     return history
 
 
+async def early_turn_anchor(
+    db: AsyncSession, user_id: str, conversation_id: str, turn: int,
+) -> dict[str, Any] | None:
+    """Return turn 1's user message when older turns have scrolled out of the recent window."""
+    if turn <= RECENT_TURNS + 1:
+        return None
+    row = await db.scalar(
+        select(ChatMemoryTurn.message).where(*_scope(user_id, conversation_id), ChatMemoryTurn.turn == 1)
+    )
+    if not row:
+        return None
+    return {"first_turn_message": row[:400], "omitted_before_turn": max(2, turn - RECENT_TURNS)}
+
+
 async def recall(
     db: AsyncSession, user_id: str, conversation_id: str, turn: int, message: str,
 ) -> list[dict[str, Any]]:

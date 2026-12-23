@@ -52,7 +52,7 @@ _ADDRESS_RE = re.compile(
     re.IGNORECASE,
 )
 _PRICE_CAP_RE = re.compile(
-    r"\b(under|below|less than|up to|within|at most|no more than|max(?:imum)?(?: total)?|budget(?: of| is|:)?)[ \t]*"
+    r"\b(under|below|less than|up to|within|at most|no more than|max(?:imum)?(?: total)?|budget(?: of| is| to|:)?)[ \t]*"
     r"(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d{1,2})?)\b(?!\s*(?:minutes?|mins?|hours?|hrs?)\b)",
     re.IGNORECASE,
 )
@@ -91,7 +91,7 @@ _EXACT_QUANTITY = re.compile(
 _USUAL_REQUEST = re.compile(r"\b(?:my usual|my regular|repeat my last order)\b", re.I)
 _FOOD_ACTION = re.compile(r"\b(?:order|add|get me|show|find|have|suggest|recommend|want)\b", re.I)
 _ALLERGY_ACKNOWLEDGEMENT = re.compile(r"\b(?:i(?:'m| am| have)|remember(?: this| that| it)?|please)\b", re.I)
-_QUANTITY_PREFIX_RE = re.compile(rf"^({_QUANTITY_TERM})\s+(?:plates? of\s+|portions? of\s+)?", re.I)
+_QUANTITY_PREFIX_RE = re.compile(rf"^({_QUANTITY_TERM})\s+(?:plates?(?:\s+of)?\s+|portions?(?:\s+of)?\s+)?", re.I)
 _QUANTITY_SUFFIX_RE = re.compile(rf"\s+for\s+({_QUANTITY_TERM})\b", re.I)
 _MEAL_TERMS = {"breakfast", "brunch", "lunch", "dinner", "meal"}
 _FILLER_TOKENS = frozenset({
@@ -135,6 +135,8 @@ def is_ambiguous_request(message: str, has_history: bool = False) -> bool:
     if re.search(r"\bspicy\b", text, re.I) and _PRICE_CAP_RE.search(text) and _ETA_CAP_RE.search(text):
         return False
     stripped = _ETA_CAP_RE.sub("", _PRICE_CAP_RE.sub("", text))
+    if re.search(r"[\u0900-\u097f]", stripped):
+        return False
     tokens = re.findall(r"[a-z]+", stripped.lower())
     if not tokens:
         return True
@@ -234,7 +236,9 @@ class SingleDishRequest:
 
 def _single_dish_request(message: str, limits: dict[str, Any]) -> SingleDishRequest | None:
     """Recognize a single catalog choice without guessing at multi-item or browse requests."""
-    raw = message.lower().strip(" .!")
+    raw = message.lower().strip(" .!।")
+    if re.search(r"[^\x00-\x7f₹]", raw):
+        return None
     if _USUAL_REQUEST.search(raw) or "remember" in raw or raw.endswith("?"):
         return None
     query = _ORDER_PREFIX_RE.sub("", raw, count=1)

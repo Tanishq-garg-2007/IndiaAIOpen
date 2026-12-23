@@ -844,3 +844,60 @@ async def test_remove_then_track_and_cancel_without_browser_history(workspace_db
         assert result["tool_trace"][0]["tool"] == tool
         assert result["tool_trace"][0]["arguments"]["order_id"] == order_id
         assert result["tool_trace"][0]["error_code"] is None
+
+
+def test_devanagari_voice_request_is_not_reduced_to_ascii_container_word():
+    assert genie._single_dish_request("1 plate पनीर टिक्का मसाला करना।", {}) is None
+    assert genie.is_ambiguous_request("पनीर टिक्का मसाला चाहिए") is False
+
+
+def test_quantity_prefix_strips_bare_plate_unit():
+    parsed = genie._single_dish_request("1 plate paneer tikka masala", {})
+    assert parsed is not None
+    assert parsed.quantity == 1
+    assert parsed.search["dish_query"] == "paneer tikka masala"
+
+
+@pytest.mark.asyncio
+async def test_single_dish_typo_fuzzy_matches_catalog_dish(workspace_db, monkeypatch):
+    factory, user_id, restaurant_id, _ = workspace_db
+    async with factory() as db:
+        db.add(Dish(
+            id="pbm-1", name="Paneer Butter Masala (Regular)", restaurant_id=restaurant_id,
+            price=220, is_veg=True, contains_egg=False, allergens=[], in_stock=True,
+        ))
+        await db.commit()
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    result = await _turn(agent, factory, user_id, "One panner butter masala")
+    assert not result["reply"].startswith(genie.NO_MATCH_PREFIX)
+    assert "substitute for panner" not in result["reply"].lower()
+    assert result["preview"] is not None
+    assert result["preview"]["cart"]["items"][0]["dish_id"] == "pbm-1"
+
+
+def test_cart_edit_defers_devanagari_dish_name_to_llm():
+    from app.agent.cart_edits import parse_cart_request
+    assert parse_cart_request("पनीर हटा दो", has_history=True) is None
+    assert parse_cart_request("swap paneer with पनीर टिक्का", has_history=True) is None
+
+
+@pytest.mark.asyncio
+async def test_cart_edit_replace_fuzzy_matches_typo_in_mid_session(workspace_db, monkeypatch):
+    factory, user_id, restaurant_id, dish_id = workspace_db
+    async with factory() as db:
+        db.add(Dish(
+            id="pbm-swap", name="Paneer Butter Masala (Regular)", restaurant_id=restaurant_id,
+            price=220, is_veg=True, contains_egg=False, allergens=[], in_stock=True,
+        ))
+        await db.commit()
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
+    agent = genie.GenieAgent(ScriptedRouter())
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    swapped = await _turn(agent, factory, user_id, "swap paneer meal with panner butter masala")
+    assert swapped["preview"] is not None
+    assert swapped["preview"]["cart"]["items"][0]["dish_id"] == "pbm-swap"
+
+

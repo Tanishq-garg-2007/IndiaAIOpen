@@ -117,7 +117,11 @@ async def apply_cart_edit(
         user, (*prior.diets, *requested_diets), [*prior.allergens, *limits.get("exclude_allergens", [])],
         _lowest_limit(prior.max_eta_min, limits.get("max_eta_min")),
     )
-    max_total = _lowest_limit(user.cart_max_total, limits.get("max_total"), (undo or {}).get("max_total"))
+    max_total = (
+        float(limits["max_total"])
+        if limits.get("max_total") is not None
+        else _lowest_limit(user.cart_max_total, (undo or {}).get("max_total"))
+    )
     user.cart_max_total = max_total if quantities else None
     user.cart_restrictions = restrictions.model_dump(mode="json") if quantities else None
     await db.flush()

@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import asdict, dataclass
+from difflib import get_close_matches
 from typing import Any
 
 from sqlalchemy import select, update
@@ -87,8 +88,21 @@ def _clause(text: str) -> Edit | None:
     return None
 
 
+_BUDGET_EDIT_RE = re.compile(
+    r"^(?:please\s+)?(?:set|raise|increase|change|update|lower)\s+(?:my\s+)?(?:budget|limit|cap|max(?:imum)?(?:\s+total)?)\b",
+    re.I,
+)
+_NON_ITEM_TARGETS = frozenset({"budget", "limit", "cap", "max total", "maximum total", "price limit", "spending limit"})
+
+
+def _has_non_ascii_word(text: str) -> bool:
+    return bool(re.search(r"[^\x00-\x7f₹]", text or ""))
+
+
 def parse_cart_request(message: str, *, has_history: bool) -> list[Edit] | str | None:
     text = message.strip().rstrip(".!।").strip()
+    if _BUDGET_EDIT_RE.search(text):
+        return None
     if _UNDO.fullmatch(text):
         return "undo"
     if re.fullmatch(r"(?:show|view|check) (?:me )?(?:my |the )?cart|(?:mera )?cart dikhao", text, re.I):
@@ -108,6 +122,10 @@ def parse_cart_request(message: str, *, has_history: bool) -> list[Edit] | str |
     if edit and (edit.action in {"double", "half", "replace", "increase", "decrease"} or (
         has_history and edit.action in {"add", "remove", "set"}
     )):
+        if _name(edit.name) in _NON_ITEM_TARGETS:
+            return None
+        if _has_non_ascii_word(edit.name) or _has_non_ascii_word(edit.replacement):
+            return None
         return [edit]
     if re.fullmatch(r"(?:edit|change|swap) (?:it|(?:my |the )?cart)", text, re.I):
         return "clarify"
@@ -131,9 +149,42 @@ async def _reference(
     return names
 
 
+async def _fuzzy_correct_dish_name(
+    db: AsyncSession, user: User, name: str, restaurant_id: str | None, limits: dict[str, Any],
+) -> str | None:
+    """Correct minor typos (e.g. panner -> paneer) against open in-stock catalog dish tokens."""
+    filters = {key: limits[key] for key in ("diet", "exclude_allergens", "max_eta_min") if key in limits}
+    if restaurant_id:
+        try:
+            menu = await get_menu(db, user, GetMenuInput(restaurant_id=restaurant_id, limit=50, **filters),
+                                  profile_safe_only=True)
+        except LookupError:
+            return None
+        dish_names = [dish.name for dish in menu.dishes if dish.in_stock and menu.restaurant and menu.restaurant.is_open]
+    else:
+        search = await search_restaurants(db, user, SearchRestaurantsInput(only_open=True, limit=30, **filters))
+        dish_names = [dish.name for restaurant in search.restaurants for dish in restaurant.matching_dishes]
+    vocab = sorted({tok for dn in dish_names for tok in re.findall(r"[a-z]+", dn.casefold()) if len(tok) >= 3})
+    tokens = re.findall(r"[a-z]+", name.casefold())
+    if not tokens or not vocab:
+        return None
+    corrected = []
+    changed = False
+    for tok in tokens:
+        if tok in vocab or len(tok) < 3:
+            corrected.append(tok)
+        elif close := get_close_matches(tok, vocab, n=1, cutoff=0.78):
+            corrected.append(close[0])
+            changed = True
+        else:
+            corrected.append(tok)
+    return " ".join(corrected) if changed else None
+
+
 async def _catalog_matches(
     db: AsyncSession, user: User, name: str, restaurant_id: str | None, limits: dict[str, Any],
-) -> list[tuple[str, str, str, str]]:
+    *, _allow_fuzzy: bool = True,
+) -> list[tuple[str, str, str, str, float]]:
     filters = {key: limits[key] for key in ("diet", "exclude_allergens", "max_eta_min") if key in limits}
     if restaurant_id:
         try:
@@ -141,13 +192,44 @@ async def _catalog_matches(
                                   profile_safe_only=True)
         except LookupError:
             return []
-        return [(dish.id, dish.name, restaurant_id, dish.restaurant_name) for dish in menu.dishes
-                if dish.in_stock and menu.restaurant and menu.restaurant.is_open]
-    search = await search_restaurants(db, user, SearchRestaurantsInput(
-        dish_query=name, only_open=True, limit=30, **filters,
-    ))
-    return [(dish.dish_id, dish.name, restaurant.id, restaurant.name)
-            for restaurant in search.restaurants for dish in restaurant.matching_dishes]
+        matches = [(dish.id, dish.name, restaurant_id, dish.restaurant_name, float(dish.price)) for dish in menu.dishes
+                   if dish.in_stock and menu.restaurant and menu.restaurant.is_open]
+    else:
+        search = await search_restaurants(db, user, SearchRestaurantsInput(
+            dish_query=name, only_open=True, limit=30, **filters,
+        ))
+        matches = [(dish.dish_id, dish.name, restaurant.id, restaurant.name, float(dish.price))
+                   for restaurant in search.restaurants for dish in restaurant.matching_dishes]
+    if not matches and _allow_fuzzy:
+        if corrected := await _fuzzy_correct_dish_name(db, user, name, restaurant_id, limits):
+            matches = await _catalog_matches(db, user, corrected, restaurant_id, limits, _allow_fuzzy=False)
+    if not matches and _allow_fuzzy:
+        # Language-agnostic fallback for extra trailing/leading filler words:
+        # match dishes whose full name tokens are a subset of the query tokens.
+        q_tokens = set(re.findall(r"[a-z]+", name.casefold()))
+        if len(q_tokens) >= 2:
+            if restaurant_id:
+                try:
+                    full_menu = await get_menu(db, user, GetMenuInput(restaurant_id=restaurant_id, limit=50, **filters),
+                                               profile_safe_only=True)
+                except LookupError:
+                    full_menu = None
+                pool = [(d.id, d.name, restaurant_id, d.restaurant_name, float(d.price))
+                        for d in (full_menu.dishes if full_menu else [])
+                        if d.in_stock and full_menu and full_menu.restaurant and full_menu.restaurant.is_open]
+            else:
+                broad = await search_restaurants(db, user, SearchRestaurantsInput(only_open=True, limit=30, **filters))
+                pool = [(d.dish_id, d.name, r.id, r.name, float(d.price))
+                        for r in broad.restaurants for d in r.matching_dishes]
+            subset = [
+                row for row in pool
+                if (d_tokens := set(re.findall(r"[a-z]+", row[1].casefold())))
+                and len(d_tokens) >= 2
+                and d_tokens.issubset(q_tokens)
+            ]
+            if subset:
+                matches = subset
+    return matches
 
 
 async def edit_cart_turn(
@@ -254,7 +336,14 @@ async def edit_cart_turn(
                     continue
 
         name = edit.replacement if edit.action == "replace" else edit.name
+        price_hint: float | None = None
+        if price_match := re.search(r"\s*\(?\s*(?:₹|rs\.?\s*)(\d+(?:\.\d{1,2})?)\s*\)?\s*$", name, re.I):
+            price_hint = float(price_match[1])
+            name = name[:price_match.start()].strip()
         candidates = await _catalog_matches(db, user, name, restaurant_id, limits)
+        if price_hint is not None:
+            priced = [dish for dish in candidates if abs(dish[4] - price_hint) < 0.5]
+            candidates = priced or candidates
         candidates = [dish for dish in candidates if not edit.restaurant or _name(dish[3]) == _name(edit.restaurant)]
         exact = [dish for dish in candidates if _name(dish[1]) == _name(name)]
         candidates = exact or candidates
@@ -262,11 +351,18 @@ async def edit_cart_turn(
             if candidates and len({_name(dish[1]) for dish in candidates}) == 1 and not restaurant_id:
                 restaurants = list(dict.fromkeys(dish[3] for dish in candidates))
                 return await ask(index, "restaurant", restaurants, f"Which restaurant for {name}? {', '.join(restaurants)}?")
-            choices = list(dict.fromkeys(dish[1] for dish in candidates))
+            name_counts = {}
+            for dish in candidates:
+                name_counts[_name(dish[1])] = name_counts.get(_name(dish[1]), 0) + 1
+            choices = []
+            for dish in candidates:
+                label = f"{dish[1]} (₹{dish[4]:.0f})" if name_counts[_name(dish[1])] > 1 else dish[1]
+                if label not in choices:
+                    choices.append(label)
             field = "replacement" if edit.action == "replace" else "name"
             return await ask(index, field, choices, f"Which dish should I use for {name}? "
                              + (f"Options: {', '.join(choices)}." if choices else "Please name an available dish."))
-        new_id, new_name, restaurant_id, _ = candidates[0]
+        new_id, new_name, restaurant_id, _, _ = candidates[0]
         if edit.action == "replace":
             quantity = quantities.pop(dish_id)
             changes.append(f"Replaced {lines[dish_id]} with {quantity} × {new_name}.")

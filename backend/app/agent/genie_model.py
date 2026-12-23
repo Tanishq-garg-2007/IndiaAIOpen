@@ -32,6 +32,30 @@ from app.agent.request import (
 
 MAX_TOOL_ITERATIONS = 6
 
+_MUTATION_CLAIM_RE = re.compile(
+    r"(?:^\s*(?:added|replaced|removed|deleted|updated)\s+(?:\d+\s+|the\s+|your\s+)?[a-z]"
+    r"|\b(?:i(?:'ve| have)\s+)?(?:added|replaced|removed|deleted|updated)\b[^.!\n]{0,80}\b(?:to|in|from)\s+(?:your|the)\s+cart\b"
+    r"|\byour cart\s*:\s*[-•*]?\s*\d+)",
+    re.I | re.M,
+)
+
+
+def _grounded_cart_correction(live_cart_state: dict[str, Any] | None) -> str:
+    cart = (live_cart_state or {}).get("cart") if isinstance(live_cart_state, dict) else None
+    items = cart.get("items") if isinstance(cart, dict) and isinstance(cart.get("items"), list) else []
+    if not items:
+        return "I haven't made any change to your cart yet — your cart is currently empty (₹0.00). Tell me which item you'd like me to search and add."
+    summary = ", ".join(
+        f"{line.get('quantity', 1)} × {line.get('dish_name', 'item')}"
+        for line in items[:6]
+        if isinstance(line, dict)
+    )
+    total = float(cart.get("total", 0.0) or 0.0)
+    return (
+        f"I haven't changed your cart on this turn. Your actual cart currently has {summary} "
+        f"(total ₹{total:.2f}). Tell me what you'd like me to update."
+    )
+
 
 async def run_model_loop(
     turn: GenieTurn, llm: LLMRouter, preferred_provider: str | None,
@@ -141,6 +165,11 @@ async def run_model_loop(
         })
 
         # Execute each requested tool strictly via /mcp with confirmation gate.
+        valid_tool_names = {
+            t["function"]["name"]
+            for t in (turn.openai_tools or [])
+            if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+        }
         last_step_tool_indices = set()
         for tc in result_llm.tool_calls:
             try:
@@ -171,6 +200,22 @@ async def run_model_loop(
                 exec_name = "preview_order"
                 exec_args = {}
                 intercepted_note = "Show the preview and wait for explicit confirmation on the next turn."
+
+            if valid_tool_names and exec_name not in valid_tool_names and exec_name != "preview_order":
+                allowed = ", ".join(sorted(valid_tool_names))
+                turn.tool_trace.append({
+                    "tool": exec_name, "arguments": exec_args, "latency_ms": 0.0,
+                    "error_code": "INVALID_TOOL", "preview": f"Unknown tool name; valid tools: {allowed}",
+                })
+                last_step_tool_indices.add(len(turn.messages))
+                turn.messages.append({
+                    "role": "tool", "tool_call_id": tc.id,
+                    "content": json.dumps({
+                        "ok": False,
+                        "error": f"Unknown tool '{exec_name}'. Call one valid tool at a time: {allowed}",
+                    }),
+                })
+                continue
 
             if exec_name in ("add_to_cart", "preview_order"):
                 exec_args = _cart_tool_args(exec_args, turn.request_constraints)
@@ -276,3 +321,11 @@ async def run_model_loop(
 
         if turn.pending_add or no_catalog_match or turn.latest_preview or (turn.cart_changed and not re.search(r"\b(?:and|also)\b", turn.message, re.I)):
             break
+
+    # Grounding guard: never allow the model to claim a cart mutation that no tool confirmed.
+    if not turn.cart_changed and not turn.latest_preview and not turn.latest_order and not no_catalog_match and not turn.pending_add:
+        joined = "\n".join(part for part in turn.final_reply_parts if part)
+        if joined and _MUTATION_CLAIM_RE.search(joined):
+            correction = _grounded_cart_correction(turn.live_cart_state)
+            turn.final_reply_parts[:] = [correction]
+            yield {"event": "token", "data": {"text": correction}}

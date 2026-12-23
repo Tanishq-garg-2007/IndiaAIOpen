@@ -36,8 +36,11 @@ def _format_live_state(
         total_str = str(total)
     allergens = ",".join(user.allergens or []) or "none"
     cid = confirmation_id or "none"
+    rest_id = (cart.get("restaurant_id") if isinstance(cart, dict) else None) or "none"
+    rest_name = (cart.get("restaurant_name") if isinstance(cart, dict) else None) or ""
+    rest_part = f" restaurant_id={rest_id}" + (f" ({rest_name})" if rest_name else "") if items else ""
     return (
-        f"STATE: cart=[{', '.join(item_parts)}] total=₹{total_str} "
+        f"STATE: cart=[{', '.join(item_parts)}]{rest_part} total=₹{total_str} "
         f"confirmation_id={cid} diet={user.diet} "
         f"allergens={allergens} budget=₹{user.budget:.0f}"
     )

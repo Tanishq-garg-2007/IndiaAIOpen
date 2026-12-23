@@ -172,7 +172,7 @@ async def run_actions(
                 turn.final_reply_parts.append("Which order? Choose an ID: " + ", ".join(active))
             elif active:
                 order_id = active[0]
-            elif action.lower() == "track":
+            else:
                 order_id = await turn.db.scalar(select(Order.id).where(
                     Order.user_id == turn.user.id,
                 ).order_by(Order.created_at.desc()).limit(1))
