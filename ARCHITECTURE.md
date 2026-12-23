@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-    U["Web / Voice Client / MCP Client"] -->|JWT Bearer| API["FastAPI ASGI App (app.main)\n(GET /, /health, /docs)"]
+    U["Web (Menu, Agent, Order History) / Voice / MCP Client"] -->|JWT Bearer| API["FastAPI ASGI App (app.main)\n(GET /, /health, /docs)"]
     API --> AUTH["Auth, Rate Limit & Eval Tokens\n(/api/auth, /api/eval/token)"]
     API --> VOICE["Sarvam STS (/api/voice/stt, tts, turn)"]
     API --> AGENT["Genie Agent (/api/chat, /api/chat/stream)"]
@@ -13,8 +13,10 @@ flowchart LR
     API --> MCP["Authenticated MCP Server (/mcp)"]
 
     AGENT --> CONV["Conversation State\n(app.agent.conversation)"]
+    AGENT --> MEMORY["Recent History and Semantic Recall\n(app.agent.session_memory)"]
+    AGENT --> EDITS["Validated Chat Cart Edits\n(app.commerce.chat_cart)"]
     AGENT --> ROUTER["Multi-Tier LLM Router\n(Groq -> Gemini -> OpenRouter)"]
-    AGENT -->|"Streamable HTTP + Bearer JWT\n(No direct DB bypass)"| MCP
+    AGENT -->|"Streamable HTTP + Bearer JWT"| MCP
     VOICE --> AGENT
 
     MCP --> SVC["Commerce Facade (app.commerce.service)"]
@@ -22,8 +24,34 @@ flowchart LR
     SVC --> SUB["Submodules: catalog, cart,\ncheckout_policy, groups"]
     SUB --> GUARD["Code-Level Guardrails\n(sanitizer, safety, confirmation)"]
     SUB --> DB[("SQLAlchemy Async\nSQLite (PRAGMA FK) / PostgreSQL")]
+    CONV --> DB
+    MEMORY --> DB
+    MEMORY -->|"When enabled"| EMBED["Google Gemini Embedding API"]
+    EDITS --> SUB
     SVC --> SIM["Order Lifecycle Simulator\n(SSE Broadcaster)"]
 ```
+
+## Shopping modes and shared cart
+
+The app shell renders the navigation, keeps the Agent panel mounted when the user switches views, and shares the authenticated account cart across Agent and Menu. Starting a new Agent chat creates a new conversation ID. [App.tsx](frontend/src/App.tsx)
+
+- Menu reads the REST catalog for the saved city, sorts restaurants by open status and distance, and shows dishes grouped by category with price, dietary information, allergens, and stock. A cross-restaurant add asks before replacing the account cart. [MenuPanel.tsx](frontend/src/components/MenuPanel.tsx)
+- Manual checkout reviews and places orders through `POST /api/orders/preview` and `POST /api/orders/place`. The user accepts the displayed bill and responds to any high-value challenge before placement. Agent checkout uses the same commerce policy through MCP. [ManualCheckout.tsx](frontend/src/components/ManualCheckout.tsx)
+- Order History reads `GET /api/orders?limit=20&offset=0`. The backend scopes results to the authenticated user and sorts them newest first with a stable order ID tie-breaker. The UI displays each order's latest fetched status and opens this view after successful manual placement. [OrderHistory.tsx](frontend/src/components/OrderHistory.tsx)
+
+## Hybrid session memory
+
+Session memory stores a rolling window of up to 64 completed turns in `ChatMemoryTurn`, keyed by account and conversation. Genie loads up to four recent turns from that store, with browser-supplied history as a fallback when the store has no turns. Persisted conversation restrictions and pending actions are separate from the transcript. [session_memory.py](backend/app/agent/session_memory.py)
+
+With `SESSION_EMBEDDINGS_ENABLED=true` and a configured Gemini key, the service sends bounded user text and a summary of verified cart item names and quantities to `gemini-embedding-2`. It stores normalized 768-dimensional vectors as JSON in the app database. On recall, it embeds the current message and cosine-ranks eligible older turns within the same account and conversation, returning up to three that pass the similarity threshold. The bounded scan runs in the application using SQLite or PostgreSQL. Recent history remains available when embedding is disabled or the provider is unavailable.
+
+Genie can use recalled choices and preferences to interpret a later request. The live cart and catalog supply quantities, availability, and prices. Pending checkout approval comes from the current conversation state and a matching commerce preview.
+
+## Cart edits within a conversation
+
+Cart edit routing handles common explicit English and Hinglish requests to add, remove, replace, set a quantity, double or halve a quantity, combine edits, or undo the last change. It resolves relative references against the live cart using recent context and semantic recall when available. For an ambiguous request, Genie asks first and saves any offered choices for the immediate next turn. An odd quantity requires clarification before halving. [cart_edits.py](backend/app/agent/cart_edits.py)
+
+The commerce layer applies a structured batch as a single transaction under the account cart lock. It checks the expected cart revision and single-restaurant rule and applies the commerce safety and limit checks when increasing quantities or adding items. A successful change invalidates existing previews. Each conversation keeps one undo record bound to the resulting cart revision, so a later edit from Menu or another chat prevents stale undo. Ordinary catalog and checkout tool calls continue through MCP. [chat_cart.py](backend/app/commerce/chat_cart.py)
 
 ## Live Deployment
 
@@ -53,7 +81,14 @@ The commerce service enforces checkout and cart invariants for REST and MCP. Gen
 
 ## Ask-vs-Act Heuristic Policy
 
-Genie handles clarification, discovery, and checkout in `backend/app/agent/genie.py`.
+The Genie entry point coordinates turn setup, explicit actions, model calls, and reply streaming. [genie.py](backend/app/agent/genie.py)
+
+| Responsibility | Module |
+| --- | --- |
+| Explicit cart and order actions | [genie_actions.py](backend/app/agent/genie_actions.py) |
+| Catalog candidates and prompt context | [genie_discovery.py](backend/app/agent/genie_discovery.py), [genie_catalog.py](backend/app/agent/genie_catalog.py) |
+| Streaming model calls and MCP tool execution | [genie_model.py](backend/app/agent/genie_model.py) |
+| Checkout previews and next-turn offers | [genie_offers.py](backend/app/agent/genie_offers.py) |
 
 1. **Ask once on ambiguous requests.** A vague first request or a quantity edit with an empty cart gets one question before any mutation.
 2. **Act on specific requests.** For a clear single-dish request, Genie searches MCP with the requested quantity, diet, allergens, and explicit delivery limits. The model can select an item from the eligible results in one call. If that call fails, Genie can preview an eligible catalog item using the same cart guardrails. An empty result produces a question about alternatives. More complex requests use the tool loop. Quantity edits use `set_exact_quantity`, and a one-line swap uses `replace_dish_id` to preserve quantity.
@@ -135,7 +170,7 @@ See the latest run in [README.md](README.md#live-evaluations).
 
 ## State ownership
 
-- [Conversation state](backend/app/agent/conversation.py) persists safety restrictions and lets only the immediately following turn consume a pending offer. Restriction changes invalidate commerce previews and recheck the cart. Add-item approval prepares a separate checkout preview.
+- [Conversation state](backend/app/agent/conversation.py) persists safety restrictions and lets only the immediately following turn consume a pending offer. Restriction changes invalidate commerce previews and recheck the cart. Add-item approval prepares a separate checkout preview. Stored turns, pending cart clarifications, and undo are conversation-scoped. The active cart and its revision belong to the account.
 - The commerce facade delegates to [catalog](backend/app/commerce/catalog.py), [cart](backend/app/commerce/cart.py), [checkout policy](backend/app/commerce/checkout_policy.py), and [groups](backend/app/commerce/groups.py). Order creation remains in the facade and binds the preview policy and high-value challenge in a single checkout flow.
 - [Rate limiting](backend/app/auth/rate_limit.py) applies per-process fixed-window limits using `X-Forwarded-For` behind Render's proxy (including `signup: 24/min`, `login: 12/min`, and `eval: 300/min` on `/api/eval/token`).
-- Production runs [the release migration](backend/app/db/migrate.py) before serving requests, requires PostgreSQL (local SQLite enables `PRAGMA foreign_keys=ON`), and resumes pending order simulations on startup.
+- Production runs [the release migration](backend/app/db/migrate.py) before serving requests. [Schema version 4](backend/app/db/session.py) includes stored chat turns, cart revisions, and the conversation fields for undo and pending cart clarification. Production requires PostgreSQL, local SQLite enables `PRAGMA foreign_keys=ON`, and the simulator resumes pending orders on startup.

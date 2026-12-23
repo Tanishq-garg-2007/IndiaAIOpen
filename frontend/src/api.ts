@@ -113,6 +113,7 @@ export function fetchRestaurants(params: {
   diet?: DietType;
   only_open?: boolean;
   limit?: number;
+  signal?: AbortSignal;
 } = {}) {
   const qs = new URLSearchParams();
   if (params.query) qs.set('query', params.query);
@@ -120,15 +121,15 @@ export function fetchRestaurants(params: {
   if (params.diet) qs.set('diet', params.diet);
   if (params.only_open !== undefined) qs.set('only_open', String(params.only_open));
   qs.set('limit', String(params.limit ?? 20));
-  return request<SearchRestaurantsOutput>(`/api/restaurants?${qs.toString()}`);
+  return request<SearchRestaurantsOutput>(`/api/restaurants?${qs.toString()}`, { signal: params.signal });
 }
 
-export function fetchMenu(restaurantId: string, params: { diet?: DietType; query?: string; limit?: number } = {}) {
+export function fetchMenu(restaurantId: string, params: { diet?: DietType; query?: string; limit?: number; signal?: AbortSignal } = {}) {
   const qs = new URLSearchParams();
   if (params.diet) qs.set('diet', params.diet);
   if (params.query) qs.set('query', params.query);
   qs.set('limit', String(params.limit ?? 30));
-  return request<GetMenuOutput>(`/api/restaurants/${encodeURIComponent(restaurantId)}/menu?${qs.toString()}`);
+  return request<GetMenuOutput>(`/api/restaurants/${encodeURIComponent(restaurantId)}/menu?${qs.toString()}`, { signal: params.signal });
 }
 
 export const fetchCart = () => request<ViewCartOutput>('/api/cart');
@@ -168,7 +169,8 @@ export const placeOrder = (confirmation_id: string, high_value_confirmed = false
     body: JSON.stringify({ confirmation_id, high_value_confirmed, reconfirmation_id }),
   });
 
-export const fetchOrders = () => request<OrderRecord[]>('/api/orders');
+export const fetchOrders = (limit = 20, offset = 0, signal?: AbortSignal) =>
+  request<OrderRecord[]>(`/api/orders?limit=${limit}&offset=${offset}`, { signal });
 
 export const cancelOrder = (order_id: string, reason = 'User requested cancellation') =>
   request<CancelOrderOutput>(`/api/orders/${encodeURIComponent(order_id)}/cancel`, {

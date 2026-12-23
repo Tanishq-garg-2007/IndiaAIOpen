@@ -1,179 +1,49 @@
-"""Multi-tier OpenAI-compatible LLM failover router with telemetry tracking."""
+"""Run model completions against ordered provider tiers with failover."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import os
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-import httpx
-from openai import (
-    APIConnectionError,
-    APIStatusError,
-    APITimeoutError,
-    AsyncOpenAI,
-    BadRequestError,
-    RateLimitError,
-)
+from openai import AsyncOpenAI, BadRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.llm_providers import (
+    ProviderTier,
+    _cooldown_seconds,
+    _is_failover_error,
+    _is_transient_rate_or_503,
+    _retry_after_seconds,
+    build_tiers,
+)
+from app.agent.llm_telemetry import (
+    GEMINI_PRICE_CHECKED_ON as GEMINI_PRICE_CHECKED_ON,
+)
+from app.agent.llm_telemetry import (
+    GEMINI_PRICE_SOURCE as GEMINI_PRICE_SOURCE,
+)
+from app.agent.llm_telemetry import (
+    estimate_cost,
+)
+from app.agent.llm_telemetry import (
+    estimate_gemini_paid_cost as estimate_gemini_paid_cost,
+)
+from app.agent.llm_telemetry import (
+    log_telemetry as log_telemetry,
+)
+from app.agent.thought_filter import _strip_thoughts, _ThoughtStreamFilter
 from app.config import get_settings
-from app.db.models import TelemetryLog
 
 logger = logging.getLogger(__name__)
-
-# Approximate pricing per 1M tokens (USD) for cost estimation in telemetry.
-# Gemini/OpenRouter free-tier Gemma routes default to $0.0 unless paid billing is used.
-PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
-    "qwen/qwen3.8-27b": (0.27, 0.85),
-    "openai/gpt-oss-120b": (0.15, 0.60),
-    "openai/gpt-oss-20b": (0.075, 0.30),
-    "gemma-4-31b-it": (0.0, 0.0),
-    "gemma-4-26b-a4b-it": (0.0, 0.0),
-    "gemini-3-flash-preview": (0.0, 0.0),
-    "gemini-3.1-flash-lite": (0.0, 0.0),
-    "google/gemma-4-31b-it:free": (0.0, 0.0),
-}
-
-GEMINI_PAID_PRICING_PER_1M_USD = {
-    "gemini-3-flash-preview": (0.50, 3.00),
-    "gemini-3.1-flash-lite": (0.25, 1.50),
-}
-GEMINI_PRICE_SOURCE = "https://aistudio.google.com/docs/pricing"
-GEMINI_PRICE_CHECKED_ON = "2026-12-23"
-
-
-def estimate_gemini_paid_cost(model_id: str, prompt_tokens: int, completion_tokens: int) -> float:
-    input_rate, output_rate = GEMINI_PAID_PRICING_PER_1M_USD.get(model_id, (0.0, 0.0))
-    return (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
-
 
 DEFAULT_TIMEOUT_SECONDS = 12.0
 FALLBACK_TIMEOUT_SECONDS = 15.0
 _BACKOFF_DELAYS = (1.0,)
-_DAILY_QUOTA_KEYWORDS = ("requests per day", "rpd", "daily")
-_THOUGHT_COMPLETE_RE = re.compile(r"<(thought|think)>.*?</\1>\s*", re.DOTALL | re.IGNORECASE)
-_THOUGHT_UNCLOSED_RE = re.compile(r"<(thought|think)>.*$", re.DOTALL | re.IGNORECASE)
-_OPEN_THOUGHT_RE = re.compile(r"<(thought|think)>", re.IGNORECASE)
-_OPEN_THOUGHT_TAGS = ("<thought>", "<think>")
-_FAILOVER_400_KEYWORDS = (
-    "tool",
-    "function",
-    "schema",
-    "json",
-    "stream_options",
-    "validation",
-    "parameters",
-    "argument",
-    "tool_use",
-    "payload",
-    "context_length",
-    "too large",
-)
-
-
-def _strip_thoughts(text: str) -> str:
-    """Remove complete or unclosed <thought>/<think> blocks from model text."""
-    cleaned = _THOUGHT_COMPLETE_RE.sub("", text or "")
-    cleaned = _THOUGHT_UNCLOSED_RE.sub("", cleaned)
-    return cleaned.strip()
-
-
-def _trailing_open_tag_prefix_len(text: str) -> int:
-    """Return length of the longest suffix matching a prefix of <thought> or <think>."""
-    lower = text.lower()
-    max_len = min(len(lower), max(len(t) for t in _OPEN_THOUGHT_TAGS) - 1)
-    for size in range(max_len, 0, -1):
-        suffix = lower[-size:]
-        if any(tag.startswith(suffix) for tag in _OPEN_THOUGHT_TAGS):
-            return size
-    return 0
-
-
-class _ThoughtStreamFilter:
-    """Stateful streaming filter preventing <thought>/<think> leaks across chunk boundaries."""
-
-    def __init__(self) -> None:
-        self._buf = ""
-        self._in_thought = False
-        self._active_tag = ""
-        self._after_close = False
-
-    def push(self, chunk: str) -> str:
-        if not chunk:
-            return ""
-        self._buf += chunk
-        emitted: list[str] = []
-
-        while self._buf:
-            if self._in_thought:
-                close_tag = f"</{self._active_tag}>"
-                idx = self._buf.lower().find(close_tag)
-                if idx != -1:
-                    self._buf = self._buf[idx + len(close_tag) :]
-                    self._in_thought = False
-                    self._active_tag = ""
-                    self._after_close = True
-                    continue
-                keep = len(close_tag) - 1
-                if len(self._buf) > keep:
-                    self._buf = self._buf[-keep:]
-                break
-
-            if self._after_close:
-                stripped = self._buf.lstrip()
-                if not stripped:
-                    self._buf = ""
-                    break
-                self._buf = stripped
-                self._after_close = False
-
-            match = _OPEN_THOUGHT_RE.search(self._buf)
-            if match:
-                if match.start() > 0:
-                    emitted.append(self._buf[: match.start()])
-                self._in_thought = True
-                self._active_tag = match.group(1).lower()
-                self._buf = self._buf[match.end() :]
-                continue
-
-            hold = _trailing_open_tag_prefix_len(self._buf)
-            if hold > 0:
-                safe = self._buf[:-hold]
-                if safe:
-                    emitted.append(safe)
-                self._buf = self._buf[-hold:]
-                break
-
-            emitted.append(self._buf)
-            self._buf = ""
-
-        return "".join(emitted)
-
-    def flush(self) -> str:
-        if self._in_thought:
-            self._buf = ""
-            return ""
-        out = self._buf.lstrip() if self._after_close else self._buf
-        self._buf = ""
-        self._after_close = False
-        return out
-
-
-@dataclass(frozen=True)
-class ProviderTier:
-    name: str
-    env_key: str
-    api_key: str
-    base_url: str
-    model: str
-
 
 # Shared across turns so new requests skip temporarily unavailable routes.
 _cooldown_until: dict[ProviderTier, float] = {}
@@ -208,104 +78,8 @@ class LLMResult:
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
-def estimate_cost(model_id: str, prompt_tokens: int, completion_tokens: int) -> tuple[float, float]:
-    """Estimate USD and INR cost from token counts."""
-    settings = get_settings()
-    in_rate, out_rate = PRICING_PER_1M_USD.get(model_id, (0.0, 0.0))
-    usd = (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
-    inr = usd * settings.usd_to_inr
-    return round(usd, 6), round(inr, 4)
-
-
-def _collect_keys(env_list_name: str, single_key: str, settings_list: str = "") -> list[str]:
-    """Merge comma-separated settings/env var keys with single settings key, preserving order and deduping."""
-    combined_list = ",".join(part for part in (settings_list, os.getenv(env_list_name, "")) if part)
-    raw_items = [k.strip() for k in combined_list.split(",") if k.strip()]
-    single = (single_key or "").strip()
-    if single:
-        raw_items.append(single)
-    seen: set[str] = set()
-    keys: list[str] = []
-    for k in raw_items:
-        if k not in seen:
-            seen.add(k)
-            keys.append(k)
-    return keys
-
-
 def _build_tiers() -> list[ProviderTier]:
-    settings = get_settings()
-    groq_keys = _collect_keys("GROQ_API_KEYS", settings.groq_api_key, settings.groq_api_keys)
-    gemini_keys = _collect_keys("GEMINI_API_KEYS", settings.gemini_api_key, settings.gemini_api_keys)
-    openrouter_key = settings.openrouter_api_key.strip()
-
-    tiers: list[ProviderTier] = []
-    groq_models = [settings.groq_model]
-    if groq_keys:
-        for model_name in groq_models:
-            for key in groq_keys:
-                tiers.append(
-                    ProviderTier(
-                        name="groq",
-                        env_key="GROQ_API_KEY",
-                        api_key=key,
-                        base_url=settings.groq_base_url,
-                        model=model_name,
-                    )
-                )
-    else:
-        for model_name in groq_models:
-            tiers.append(
-                ProviderTier(
-                    name="groq",
-                    env_key="GROQ_API_KEY",
-                    api_key="",
-                    base_url=settings.groq_base_url,
-                    model=model_name,
-                )
-            )
-
-    gemini_models = list(
-        dict.fromkeys(
-            m.strip()
-            for m in (settings.gemini_model, settings.gemini_fallback_model, "gemma-4-31b-it")
-            if m and m.strip()
-        )
-    )
-    if gemini_keys:
-        for index, model_name in enumerate(gemini_models):
-            tier_name = "gemini" if index == 0 else "gemini-fallback"
-            for key in gemini_keys:
-                tiers.append(
-                    ProviderTier(
-                        name=tier_name,
-                        env_key="GEMINI_API_KEY",
-                        api_key=key,
-                        base_url=settings.gemini_base_url,
-                        model=model_name,
-                    )
-                )
-    else:
-        tiers.append(
-            ProviderTier(
-                name="gemini",
-                env_key="GEMINI_API_KEY",
-                api_key="",
-                base_url=settings.gemini_base_url,
-                model=settings.gemini_model,
-            )
-        )
-
-    tiers.append(
-        ProviderTier(
-            name="openrouter",
-            env_key="OPENROUTER_API_KEY",
-            api_key=openrouter_key,
-            base_url=settings.openrouter_base_url,
-            model=settings.openrouter_model,
-        )
-    )
-    return tiers
+    return build_tiers(get_settings())
 
 
 def _order_tiers(preferred_provider: str | None = None) -> tuple[list[ProviderTier], list[str]]:
@@ -326,106 +100,6 @@ def _order_tiers(preferred_provider: str | None = None) -> tuple[list[ProviderTi
         return configured, missing_keys
     rest = [t for t in configured if t not in primary]
     return primary + rest, missing_keys
-
-
-def _is_daily_quota_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(tok in msg for tok in _DAILY_QUOTA_KEYWORDS)
-
-
-def _is_transient_rate_or_503(exc: Exception) -> bool:
-    if _is_daily_quota_error(exc):
-        return False
-    if isinstance(exc, RateLimitError):
-        return True
-    if isinstance(exc, APIStatusError):
-        status = getattr(exc, "status_code", 0) or 0
-        if status in (429, 503):
-            return True
-    return False
-
-
-def _retry_after_seconds(exc: Exception) -> float:
-    if not isinstance(exc, APIStatusError):
-        return 0.0
-    try:
-        return max(0.0, float(exc.response.headers.get("retry-after", "")))
-    except ValueError:
-        return 0.0
-
-
-def _cooldown_seconds(exc: Exception) -> float:
-    status = getattr(exc, "status_code", None)
-    if status == 429:
-        base = 300.0 if _is_daily_quota_error(exc) else 20.0
-        return min(900.0, max(base, _retry_after_seconds(exc)))
-    if status in (401, 403, 404):
-        return 300.0
-    if status == 503 or isinstance(exc, (APITimeoutError, APIConnectionError)):
-        return 15.0
-    return 0.0
-
-
-def _is_failover_error(exc: Exception) -> bool:
-    """Return True if error warrants failover to the next LLM tier."""
-    if isinstance(exc, (RateLimitError, APITimeoutError, APIConnectionError, httpx.TimeoutException)):
-        return True
-    if isinstance(exc, APIStatusError):
-        status = getattr(exc, "status_code", 0) or 0
-        if status in (401, 403, 404, 413, 429) or status >= 500:
-            return True
-        if status == 400:
-            msg = str(exc).lower()
-            if any(k in msg for k in _FAILOVER_400_KEYWORDS):
-                return True
-    if isinstance(exc, BadRequestError):
-        msg = str(exc).lower()
-        if any(k in msg for k in _FAILOVER_400_KEYWORDS):
-            return True
-    return False
-
-
-async def log_telemetry(
-    db: AsyncSession,
-    *,
-    user_id: str | None = None,
-    provider: str = "",
-    model_id: str = "",
-    fallback_used: bool = False,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    estimated_cost_usd: float = 0.0,
-    estimated_cost_inr: float = 0.0,
-    stt_ms: float = 0.0,
-    llm_ttft_ms: float = 0.0,
-    mcp_tool_ms: float = 0.0,
-    tts_ms: float = 0.0,
-    total_turn_ms: float = 0.0,
-    tool_calls_count: int = 0,
-    guardrail_blocks_count: int = 0,
-) -> TelemetryLog:
-    """Persist a TelemetryLog row safely."""
-    row = TelemetryLog(
-        id=str(uuid.uuid4()),
-        user_id=user_id,
-        provider=provider,
-        model_id=model_id,
-        fallback_used=fallback_used,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        estimated_cost_usd=estimated_cost_usd,
-        estimated_cost_inr=estimated_cost_inr,
-        stt_ms=stt_ms,
-        llm_ttft_ms=llm_ttft_ms,
-        mcp_tool_ms=mcp_tool_ms,
-        tts_ms=tts_ms,
-        total_turn_ms=total_turn_ms,
-        tool_calls_count=tool_calls_count,
-        guardrail_blocks_count=guardrail_blocks_count,
-    )
-    db.add(row)
-    await db.commit()
-    return row
 
 
 class LLMRouter:

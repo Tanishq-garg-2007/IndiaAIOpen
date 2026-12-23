@@ -1,15 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import {
   Send,
-  Sparkles,
-  ShieldAlert,
-  ShieldCheck,
-  Clock,
-  CloudRain,
-  Sun,
   Loader2,
-  CheckCircle2,
-  AlertTriangle,
 } from 'lucide-react';
 import { fetchCart, fetchContextSuggestions, streamChat } from '../api';
 import type {
@@ -24,12 +16,13 @@ import type {
   VoiceLatencies,
   VoiceTurnResponse,
 } from '../types';
-import { ToolTrace } from './ToolTrace';
-import { OrderTracker } from './OrderTracker';
+import { ChatTranscript } from './ChatTranscript';
+import { ChatContextHeader } from './ChatContextHeader';
 import { VoiceConsole } from './VoiceConsole';
 
 export interface ChatPanelHandle {
   previewCart: () => Promise<void>;
+  invalidatePreview: () => void;
 }
 
 interface ChatPanelProps {
@@ -193,6 +186,9 @@ export function ChatPanel({
             if (typeof data.conversation_id === 'string') {
               setConversationId(data.conversation_id);
             }
+            if (data.cart && !data.preview) {
+              onCartChange(data.cart as unknown as CartState);
+            }
             const currentTurn = data.turn_number;
             if (typeof currentTurn === 'number') setTurnNumber((previous) => Math.max(previous, currentTurn));
             if (typeof data.turn_limit === 'number') setTurnLimit(data.turn_limit);
@@ -238,6 +234,10 @@ export function ChatPanel({
 
   useImperativeHandle(ref, () => ({
     previewCart: () => sendMessage('Preview my cart'),
+    invalidatePreview: () => {
+      setActivePreviewId(null);
+      setReconfirmationId(null);
+    },
   }));
 
   function handleVoiceResult(res: VoiceTurnResponse) {
@@ -292,19 +292,6 @@ export function ChatPanel({
     ]);
   }
 
-  const quickPrompts = [
-    `Find top ${user.diet} restaurants open in ${user.city}`,
-    `Suggest dinner under ₹${Math.round(user.budget)}`,
-    'Show my cart',
-  ];
-
-  const weatherIcon =
-    context?.weather.condition === 'rainy' ? (
-      <CloudRain className="h-3.5 w-3.5 text-sky-500" />
-    ) : (
-      <Sun className="h-3.5 w-3.5 text-amber-500" />
-    );
-
   function startNewChat() {
     setMessages([]);
     setConversationId(crypto.randomUUID());
@@ -317,179 +304,21 @@ export function ChatPanel({
   return (
     <section className="flex h-full flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-sm">
       {/* Contextual IST / weather header strip */}
-      {context && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-stone-100 bg-orange-50/40 px-4 py-2 text-[11px] text-stone-600">
-          <span className="inline-flex items-center gap-1 font-semibold text-stone-800">
-            {weatherIcon}
-            {context.weather.temperature_c !== null
-              ? `${context.weather.temperature_c}°C ${context.weather.condition}`
-              : context.meal_window}
-          </span>
-          <span className="text-stone-300">·</span>
-          <span className="inline-flex items-center gap-1">
-            <Clock className="h-3 w-3 text-orange-500" /> {context.ist_time} ({context.meal_window})
-          </span>
-          <span>{context.weather.source === "open-meteo" ? "Live weather" : "Time-based suggestions"}</span>
-          {context.reason && <span className="hidden text-stone-500 sm:inline">— {context.reason}</span>}
-        </div>
-      )}
+      {context && <ChatContextHeader context={context} />}
 
       {/* Messages area */}
-      <div className="scrollbar-thin flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-6">
-        {messages.length === 0 ? (
-          <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-orange-500 to-amber-500 text-white shadow-md shadow-orange-500/20">
-              <Sparkles className="h-6 w-6" />
-            </div>
-            <h2 className="mt-4 text-xl font-bold tracking-tight text-stone-900">
-              Namaste {user.name.split(' ')[0]}, what are we craving?
-            </h2>
-            <p className="mt-1.5 text-sm text-stone-500">
-              I'm Genie — every order is checked by code-level{' '}
-              <span className="font-semibold text-emerald-700">{user.diet}</span> &amp; allergen
-              guardrails over MCP.
-            </p>
-
-            {/* Context suggestion chips */}
-            {context && context.suggestions.length > 0 && (
-              <div className="mt-5 w-full">
-                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-stone-400">
-                  Safe {context.meal_window} picks in {context.city}
-                </p>
-                <div className="flex flex-wrap justify-center gap-2">
-                  {context.suggestions.slice(0, 5).map((s) => (
-                    <button
-                      key={s.dish_id}
-                      type="button"
-                      onClick={() =>
-                        void sendMessage(`Add ${s.name} from ${s.restaurant_name} to my cart`)
-                      }
-                      className="rounded-full border border-orange-200 bg-orange-50/70 px-3 py-1.5 text-xs font-medium text-orange-800 transition hover:bg-orange-100"
-                    >
-                      {s.name} · ₹{s.price.toFixed(0)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="mt-5 flex flex-wrap justify-center gap-2">
-              {quickPrompts.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => void sendMessage(p)}
-                  className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs font-medium text-stone-700 transition hover:border-stone-300 hover:bg-stone-100"
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          messages.map((msg) => {
-            const isUser = msg.role === 'user';
-            return (
-              <div key={msg.id} className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
-                <div className={isUser ? 'max-w-[82%]' : 'w-full max-w-[92%]'}>
-                  {isUser ? (
-                    <div className="rounded-2xl rounded-tr-sm bg-stone-900 px-4 py-2.5 text-sm text-white shadow-sm">
-                      {msg.content}
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {msg.toolTrace.length > 0 && <ToolTrace entries={msg.toolTrace} />}
-
-                      {(msg.content || msg.streaming) && (
-                        <div className="rounded-2xl rounded-tl-sm border border-stone-200/80 bg-[#FAFAF8] px-4 py-3 text-sm leading-relaxed text-stone-800 whitespace-pre-wrap">
-                          {msg.content}
-                          {msg.streaming && (
-                            <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse bg-orange-500 align-middle" />
-                          )}
-                        </div>
-                      )}
-
-                      {msg.error && (
-                        <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
-                          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                          <span>{msg.error}</span>
-                        </div>
-                      )}
-
-                      {/* Inline Order Preview & Confirm Card */}
-                      {msg.preview && msg.preview.ok && msg.preview.cart && msg.preview.confirmation_id && !msg.order && (
-                        <OrderPreviewCard
-                          preview={msg.preview}
-                          readyToReconfirm={reconfirmationId === msg.preview.confirmation_id}
-                          disabled={busy || limitReached || activePreviewId !== msg.preview.confirmation_id}
-                          onConfirm={() => {
-                            const cid = msg.preview!.confirmation_id!;
-                            const hvConfirmed = reconfirmationId === cid;
-                            const startsHighValue = msg.preview!.high_value_reconfirm_required && !hvConfirmed;
-                            void sendMessage(startsHighValue ? 'Confirm my order' : 'Confirm and place my order', {
-                              confirmation_id: cid,
-                              high_value_confirmed: hvConfirmed,
-                            });
-                          }}
-                        />
-                      )}
-
-                      {/* Inline Live Order Tracker */}
-                      {msg.order && (
-                        <OrderTracker
-                          order={msg.order}
-                          onOrderUpdated={(updated) => {
-                            setMessages((prev) =>
-                              prev.map((m) => (m.id === msg.id ? { ...m, order: updated } : m)),
-                            );
-                          }}
-                        />
-                      )}
-
-                      {/* Voice latency chips */}
-                      {msg.voiceLatencies && (
-                        <div className="flex flex-wrap gap-1.5 text-[10px]">
-                          <LatencyChip label="STT" ms={msg.voiceLatencies.stt_ms} />
-                          <LatencyChip label="LLM TTFT" ms={msg.voiceLatencies.llm_ttft_ms} />
-                          <LatencyChip label="MCP" ms={msg.voiceLatencies.mcp_tool_ms} />
-                          <LatencyChip label="TTS" ms={msg.voiceLatencies.tts_ms} />
-                          <LatencyChip label="Total" ms={msg.voiceLatencies.total_turn_ms} strong />
-                          {msg.voiceLatencies.tts_error && (
-                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-800">
-                              TTS skipped
-                            </span>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Subtle telemetry pill */}
-                      {msg.telemetry && !msg.streaming && (
-                        <div className="flex flex-wrap items-center gap-2 px-1 text-[10px] text-stone-400">
-                          <span>
-                            {msg.telemetry.provider || 'llm'} · {msg.telemetry.model_id || 'default'}
-                          </span>
-                          {msg.telemetry.fallback_used && (
-                            <span className="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800">
-                              fallback
-                            </span>
-                          )}
-                          <span className="tabular-nums">
-                            {Math.round(msg.telemetry.total_turn_ms)} ms
-                          </span>
-                          <span className="tabular-nums">
-                            ₹{msg.telemetry.estimated_cost_inr.toFixed(4)}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })
-        )}
-        <div ref={bottomRef} />
-      </div>
+      <ChatTranscript
+        user={user}
+        context={context}
+        messages={messages}
+        setMessages={setMessages}
+        sendMessage={sendMessage}
+        reconfirmationId={reconfirmationId}
+        activePreviewId={activePreviewId}
+        busy={busy}
+        limitReached={limitReached}
+        bottomRef={bottomRef}
+      />
 
       {/* Composer */}
       <div className="border-t border-stone-200 bg-white p-3">
@@ -544,101 +373,5 @@ export function ChatPanel({
         )}
       </div>
     </section>
-  );
-}
-
-function OrderPreviewCard({
-  preview,
-  readyToReconfirm,
-  disabled,
-  onConfirm,
-}: {
-  preview: PreviewOrderOutput;
-  readyToReconfirm: boolean;
-  disabled: boolean;
-  onConfirm: () => void;
-}) {
-  const cart = preview.cart!;
-  const needsHv = preview.high_value_reconfirm_required;
-
-  return (
-    <div className="rounded-2xl border border-orange-200 bg-orange-50/40 p-4 shadow-sm">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
-            <ShieldCheck className="h-3 w-3" /> PRE-VERIFIED ORDER PREVIEW
-          </span>
-          <h4 className="mt-1.5 text-sm font-bold text-stone-900">
-            {cart.restaurant_name || 'Your Order'}
-          </h4>
-        </div>
-        <div className="text-right">
-          <div className="tabular-nums text-base font-extrabold text-stone-900">
-            ₹{cart.total.toFixed(2)}
-          </div>
-          <div className="text-[11px] text-stone-500">ETA ~{cart.eta_min} min</div>
-        </div>
-      </div>
-
-      <ul className="mt-3 divide-y divide-orange-200/50 rounded-xl bg-white px-3 py-1 text-xs ring-1 ring-orange-100">
-        {cart.items.map((item) => (
-          <li key={item.dish_id} className="flex justify-between py-1.5">
-            <span className="text-stone-700">
-              {item.quantity}× {item.dish_name}
-            </span>
-            <span className="tabular-nums font-medium text-stone-900">
-              ₹{item.line_total.toFixed(0)}
-            </span>
-          </li>
-        ))}
-      </ul>
-
-      {preview.delivery_address && (
-        <p className="mt-2 text-xs text-stone-600">Deliver to {preview.delivery_address}</p>
-      )}
-
-      {preview.warnings && preview.warnings.length > 0 && (
-        <div className="mt-2.5 space-y-1">
-          {preview.warnings.map((w, i) => (
-            <div
-              key={i}
-              className="flex items-start gap-1.5 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 ring-1 ring-amber-200/70"
-            >
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{w}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="mt-3 flex items-center justify-between gap-2">
-        <span className="font-mono text-[10px] text-stone-400">
-          id: {preview.confirmation_id?.slice(0, 10)}
-        </span>
-        <button
-          type="button"
-          onClick={onConfirm}
-          disabled={disabled}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <CheckCircle2 className="h-3.5 w-3.5" />
-          {needsHv ? (readyToReconfirm ? 'Confirm Again & Place Order' : 'Confirm Order') : 'Confirm & Place Order'}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function LatencyChip({ label, ms, strong }: { label: string; ms: number; strong?: boolean }) {
-  return (
-    <span
-      className={`rounded-full px-2 py-0.5 tabular-nums ${
-        strong
-          ? 'bg-stone-900 font-semibold text-white'
-          : 'bg-stone-100 font-medium text-stone-600'
-      }`}
-    >
-      {label}: {Math.round(ms)}ms
-    </span>
   );
 }

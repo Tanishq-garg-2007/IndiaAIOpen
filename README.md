@@ -4,6 +4,30 @@ Production-oriented food-ordering AI backend combining an authenticated **Stream
 
 The project includes backend regressions, an official SDK smoke path and a browser checkout test.
 
+## Shopping and order history
+
+| View | What you can do |
+| --- | --- |
+| **Menu** | Browse and search restaurants in your saved city. Open a restaurant to see its dishes by category, with prices, diet and allergen labels, and availability. Add dishes to the cart and review the full bill before placing an order. |
+| **Agent** | Ask Genie for recommendations or edit your cart by text or voice. Genie asks a follow-up when it needs more detail, such as which dish to make spicy or which of several cart items to change. |
+| **Order History** | Review your placed orders, newest first, with restaurant, date, items, quantities, total, and status. Use **Load older orders** to see earlier orders. |
+
+Menu and Agent share the same account cart. Switching views keeps the current chat open. If you add from a different restaurant in Menu, the app asks before replacing your cart. Both checkout flows show a fresh preview and require explicit approval before placing an order, with a second confirmation for high-value orders.
+
+### In-session memory and cart edits
+
+Genie combines recent chat history, optional semantic recall of older turns, and the live cart. Earlier choices and preferences can help it resolve references such as “usko double kar do” after the conversation has moved on.
+
+| Action | Example |
+| --- | --- |
+| Add or remove a dish | “Add two portions of Paneer Tikka.” Later in the same chat, “Paneer Tikka hata do.” |
+| Replace a dish | “Paneer Tikka hata do, iske jagah Paneer Butter Masala add kar do.” |
+| Change quantity | “Double the Paneer Tikka,” “halve it,” “set Paneer Tikka to three,” or “increase Paneer Tikka by two.” An odd quantity prompts for a whole number when halving. |
+| Make several edits | “Remove Paneer Tikka and add two portions of Garlic Naan.” Genie asks before changing anything if it cannot resolve a requested edit. |
+| Undo the last edit | “Undo my last cart change.” Undo is available in the same chat if the shared cart has not changed since that edit. |
+
+Cart edits apply before checkout. Starting a new chat starts a fresh memory scope and keeps the account cart. See [Architecture](ARCHITECTURE.md#hybrid-session-memory) for retrieval and storage details.
+
 ## Live Deployments & Deployment Configs
 
 Deployment manifests are ready in the repo:
@@ -59,7 +83,8 @@ Fill in the keys you plan to use:
 | `EVAL_TOKEN_EXPIRE_MINUTES` | No | `60`, capped by `JWT_EXPIRE_MINUTES`. |
 | `VITE_API_BASE_URL` | Hosted frontend | Set at build time to the hosted backend's HTTPS origin. Add the frontend origin to backend `CORS_ORIGINS`. |
 | `GROQ_API_KEY` | Live chat | Primary Tier 1 LLM (`qwen/qwen3.8-27b`) |
-| `GEMINI_API_KEY` | Fallback | Google routes try `gemini-3-flash-preview` → `gemini-3.1-flash-lite` → `gemma-4-31b-it` |
+| `GEMINI_API_KEY` | Fallback or semantic recall | Google chat routes try `gemini-3-flash-preview` → `gemini-3.1-flash-lite` → `gemma-4-31b-it`. The embedding client also accepts a key from `GEMINI_API_KEYS`. |
+| `SESSION_EMBEDDINGS_ENABLED` | No | Defaults to `false`. Set to `true` with a Gemini API key to enable semantic recall within a chat. |
 | `OPENROUTER_API_KEY` | Optional | Emergency Tier 3 (`google/gemma-4-31b-it:free`) |
 | `SARVAM_API_KEY` | Voice STS | `saaras:v4` codemix STT & `bulbul:v4-flash` TTS (`ishita_enhi_customer`) |
 | `APP_BASE_URL` | No | `http://localhost:8000` (used when `MCP_IN_PROCESS=false`) |
@@ -72,6 +97,8 @@ Fill in the keys you plan to use:
 | `USD_TO_INR` | No | `84.0` (INR cost estimation rate) |
 
 Signup, login, demo tokens, chat and voice are rate limited per service process. Chat and voice also apply account limits. The public judge token limit allows 80 fresh profiles per minute per IP.
+
+Genie keeps up to 64 completed turns per account and conversation in the app database and uses up to four recent turns by default. With embeddings enabled, it sends bounded user text and a summary of cart item names and quantities to Google's Gemini embedding API. It can retrieve up to three relevant older turns from the same chat. Recent history and live cart features work with embeddings disabled.
 
 ### 3. Seed & run server
 
@@ -163,9 +190,9 @@ python scripts/verify_dataset.py
 npm --prefix frontend run build
 ```
 
-For the browser checkout regression, install the frontend's Playwright Chromium driver with `cd frontend; npx playwright install chromium`, then run `npm run test:e2e` there. To select a local Python virtual environment, set `TWIGGY_PYTHON` to its interpreter. CI also runs the browser checkout against a disposable PostgreSQL service.
+For browser regressions, run `npx playwright install chromium` and `npm run test:e2e` from `frontend/`. The suite covers Agent checkout consent, saved-city Menu browsing, the shared cart, manual checkout, Order History, and chat edits and undo. To select a local Python virtual environment, set `TWIGGY_PYTHON` to its interpreter. CI also runs browser tests against a disposable PostgreSQL service.
 
-The latest local checks recorded **171 backend tests passed**, **one Playwright checkout test passed**, and a successful TypeScript and Vite build. The official dataset contains **120 restaurants and 3,000 dishes**. The dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
+The official dataset contains **120 restaurants and 3,000 dishes**. The recorded dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
 
 The suite covers user isolation, typed MCP schemas, diet and allergen blocks, closed restaurants, cart edits and swaps, budget and ETA controls, preview expiry and invalidation, high-value reconfirmation, and the simulator. The local SDK smoke test placed a ₹136.60 order with a 28-minute displayed ETA after an unconfirmed placement attempt was rejected.
 

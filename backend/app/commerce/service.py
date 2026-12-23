@@ -113,7 +113,7 @@ async def preview_order(
         lat=user.lat,
         lng=user.lng,
     )
-    await _invalidate_previews(db, user)
+    await _invalidate_previews(db, user, bump_revision=False)
     user.cart_max_total = _lowest_limit(user.cart_max_total, requested_limit)
     user.cart_restrictions = restrictions.model_dump(mode="json")
     token = await issue_confirmation(
@@ -376,11 +376,14 @@ async def list_orders(
     db: AsyncSession,
     user: User,
     limit: int = 20,
+    *,
+    offset: int = 0,
 ) -> list[OrderRecord]:
     res = await db.execute(
         select(Order)
         .where(Order.user_id == user.id)
-        .order_by(Order.created_at.desc())
+        .order_by(Order.created_at.desc(), Order.id.desc())
+        .offset(offset)
         .limit(max(1, min(limit, 100)))
     )
     return [_order_to_record(o) for o in res.scalars().all()]

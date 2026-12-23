@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Integer,
     String,
     Text,
@@ -47,6 +48,7 @@ class User(Base):
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     budget: Mapped[float] = mapped_column(Float, nullable=False, default=500.0)
     cart_max_total: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cart_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     cart_restrictions: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
@@ -61,6 +63,27 @@ class ChatConversation(Base):
     turns: Mapped[int] = mapped_column(Integer, nullable=False)
     checkout_offer: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     safety_preferences: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    cart_undo: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    cart_edit_question: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class ChatMemoryTurn(Base):
+    __tablename__ = "chat_memory_turns"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "conversation_id"], ["chat_conversations.user_id", "chat_conversations.id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    turn: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    reply: Mapped[str] = mapped_column(Text, nullable=False)
+    cart_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
 class Restaurant(Base):

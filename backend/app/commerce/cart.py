@@ -26,7 +26,9 @@ async def _lock_cart(db: AsyncSession, user: User) -> None:
     await db.refresh(user)
 
 
-async def _invalidate_previews(db: AsyncSession, user: User) -> None:
+async def _invalidate_previews(db: AsyncSession, user: User, *, bump_revision: bool = True) -> None:
+    if bump_revision:
+        await db.execute(update(User).where(User.id == user.id).values(cart_revision=User.cart_revision + 1))
     await db.execute(
         update(ConfirmationToken)
         .where(ConfirmationToken.user_id == user.id, ConfirmationToken.used.is_(False))

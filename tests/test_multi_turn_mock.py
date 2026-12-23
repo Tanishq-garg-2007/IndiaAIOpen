@@ -10,12 +10,13 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.agent import genie
+from app.agent import genie, session_memory
 from app.agent.llm_router import LLMResult, ProviderUnavailable, ToolCallData
 from app.commerce import service
-from app.db.models import Base, Dish, Restaurant, User
+from app.config import Settings
+from app.db.models import Base, ChatConversation, Dish, Restaurant, User
 from app.guardrails.safety import check_diet_conflict
-from app.schemas.contracts import (AddToCartInput, CancelOrderInput, PlaceOrderInput, PreviewOrderInput,
+from app.schemas.contracts import (AddToCartInput, CancelOrderInput, GetMenuInput, PlaceOrderInput, PreviewOrderInput,
                                   SearchRestaurantsInput, TrackOrderInput)
 
 TEST_TMP = Path(__file__).parent / ".tmp_multi_turn"
@@ -73,14 +74,18 @@ class FakeMCP:
 class CatalogMCP(FakeMCP):
     async def list_tools(self):
         return [*(await super().list_tools()),
-                {"name": "search_restaurants", "inputSchema": {"type": "object", "properties": {}}}]
+                {"name": "search_restaurants", "inputSchema": {"type": "object", "properties": {}}},
+                {"name": "get_menu", "inputSchema": {"type": "object", "properties": {}}}]
 
     async def call_tool(self, name, arguments=None):
-        if name != "search_restaurants":
+        if name not in ("search_restaurants", "get_menu"):
             return await super().call_tool(name, arguments)
         async with self.db_factory() as db:
             user = await db.get(User, self.user_id)
-            result = await service.search_restaurants(db, user, SearchRestaurantsInput(**arguments))
+            if name == "get_menu":
+                result = await service.get_menu(db, user, GetMenuInput(**arguments), profile_safe_only=True)
+            else:
+                result = await service.search_restaurants(db, user, SearchRestaurantsInput(**arguments))
             return result.model_dump(mode="json"), 0.1
 
 
@@ -96,6 +101,204 @@ class ScriptedRouter:
             return LLMResult(tool_calls=[ToolCallData(id="mock-call", name=call[0], arguments=json.dumps(call[1]))])
         text, self.next_text = self.next_text, None
         return LLMResult(content=text or "Done.")
+
+
+async def test_session_recall_resolves_an_older_choice_and_previews_cart_edit(workspace_db, monkeypatch):
+    factory, user_id, _, dish_id = workspace_db
+    settings = Settings(_env_file=None, session_embeddings_enabled=True)
+    monkeypatch.setattr(session_memory, "get_settings", lambda: settings)
+
+    async def embed(text, *, query):
+        return [1.0, 0.0] if query or "mild paneer" in text else [0.0, 1.0]
+
+    monkeypatch.setattr(session_memory, "embed", embed)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
+
+    class MemoryRouter(ScriptedRouter):
+        async def complete(self, messages, **kwargs):
+            if messages[-2]["content"] == "Make the mild dish I liked earlier two portions":
+                context = next(message["content"] for message in messages if "retrieved by similarity" in message["content"])
+                assert "I prefer mild paneer for lunch" in context
+                assert any(message["role"] == "user" and "recent note" in message["content"] for message in messages)
+                assert dish_id in messages[-1]["content"]
+                self.next_call = ("add_to_cart", {"dish_id": dish_id, "quantity": 2, "set_exact_quantity": True})
+            return await super().complete(messages, **kwargs)
+
+    router = MemoryRouter()
+    agent = genie.GenieAgent(router)
+    router.next_call = ("add_to_cart", {"dish_id": dish_id, "quantity": 1})
+    first = await _turn(agent, factory, user_id, "I prefer mild paneer for lunch, add one portion")
+    assert first["preview"]["cart"]["items"][0]["quantity"] == 1
+    conversation_id = first["conversation_id"]
+    for index in range(session_memory.RECENT_TURNS):
+        await _turn(agent, factory, user_id, f"Here's recent note {index}", conversation_id=conversation_id)
+
+    result = await _turn(agent, factory, user_id, "Make the mild dish I liked earlier two portions",
+                         conversation_id=conversation_id)
+    assert result["preview"]["cart"]["items"][0]["dish_id"] == dish_id
+    assert result["preview"]["cart"]["items"][0]["quantity"] == 2
+    assert result["order"] is None
+
+    async with factory() as db:
+        another_user = User(email="another@example.test", password_hash="unused")
+        db.add(another_user)
+        await db.flush()
+        db.add(ChatConversation(user_id=another_user.id, id=conversation_id, turns=10))
+        await db.commit()
+        assert await session_memory.recall(db, another_user.id, conversation_id, 10, "mild paneer") == []
+        assert await session_memory.recall(db, user_id, "different-session", 10, "mild paneer") == []
+
+
+@pytest.mark.parametrize("replacement_available", [True, False])
+async def test_same_session_replaces_paneer_tikka_with_paneer_butter_masala(workspace_db, monkeypatch, replacement_available):
+    factory, user_id, restaurant_id, tikka_id = workspace_db
+    replacement_id = "paneer-butter-masala"
+    async with factory() as db:
+        tikka = await db.get(Dish, tikka_id)
+        tikka.name, tikka.price = "Paneer Tikka", 220
+        db.add(Dish(id=replacement_id, restaurant_id=restaurant_id, name="Paneer Butter Masala",
+                    price=280, is_veg=True, in_stock=replacement_available))
+        await db.commit()
+
+    monkeypatch.setattr(session_memory, "get_settings", lambda: Settings(
+        _env_file=None, session_embeddings_enabled=True,
+    ))
+
+    async def embed(text, *, query):
+        return [1.0, 0.0] if query or "tikka" in text.casefold() else [0.0, 1.0]
+
+    monkeypatch.setattr(session_memory, "embed", embed)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: CatalogMCP(user_id, factory))
+    swap_request = "Paneer Tikka hata do, इसके जगह Paneer Butter Masala order कर दो"
+
+    class SwapRouter(ScriptedRouter):
+        async def complete(self, messages, **kwargs):
+            assert not any(message["role"] == "user" and message["content"] == swap_request for message in messages)
+            return await super().complete(messages, **kwargs)
+
+    router = SwapRouter()
+    agent = genie.GenieAgent(router)
+    router.next_call = ("add_to_cart", {"dish_id": tikka_id, "quantity": 1})
+    first = await _turn(agent, factory, user_id, "Ek Paneer Tikka order kar do")
+    assert [(item["dish_id"], item["quantity"]) for item in first["preview"]["cart"]["items"]] == [(tikka_id, 1)]
+    conversation_id = first["conversation_id"]
+    for question in ("What does ETA mean?", "Is delivery included?", "Can I still edit my cart?", "Thanks for the help"):
+        await _turn(agent, factory, user_id, question, conversation_id=conversation_id)
+
+    swapped = await _turn(agent, factory, user_id, swap_request, conversation_id=conversation_id)
+    if replacement_available:
+        expected_cart = [(replacement_id, 1)]
+        assert [entry["tool"] for entry in swapped["tool_trace"]] == ["view_cart", "get_menu", "add_to_cart", "preview_order"]
+        assert [(item["dish_id"], item["quantity"]) for item in swapped["preview"]["cart"]["items"]] == expected_cart
+    else:
+        expected_cart = [(tikka_id, 1)]
+        assert swapped["preview"] is None
+        assert [entry["tool"] for entry in swapped["tool_trace"]] == ["view_cart", "get_menu"]
+    assert swapped["order"] is None
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        cart = (await service.view_cart(db, user)).cart
+        assert [(item.dish_id, item.quantity) for item in cart.items] == expected_cart
+
+
+async def test_session_cart_edits_clarify_preview_and_undo(workspace_db, monkeypatch):
+    factory, user_id, restaurant_id, tikka_id = workspace_db
+    async with factory() as db:
+        tikka = await db.get(Dish, tikka_id)
+        tikka.name, tikka.price = "Paneer Tikka", 220
+        db.add_all([
+            Dish(id="butter", restaurant_id=restaurant_id, name="Paneer Butter Masala", price=280, is_veg=True),
+            Dish(id="naan", restaurant_id=restaurant_id, name="Butter Naan", price=50, is_veg=True),
+            Dish(id="dal", restaurant_id=restaurant_id, name="Dal Makhani", price=160, is_veg=True),
+        ])
+        await db.commit()
+
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    router.next_call = ("add_to_cart", {"dish_id": tikka_id, "quantity": 1})
+    first = await _turn(agent, factory, user_id, "Ek Paneer Tikka order kar do")
+    conversation_id = first["conversation_id"]
+
+    async def chat(text, *, session=conversation_id):
+        result = await _turn(agent, factory, user_id, text, conversation_id=session)
+        assert result["order"] is None
+        return result
+
+    def items(result):
+        return {line["dish_name"]: line["quantity"] for line in result["preview"]["cart"]["items"]}
+
+    assert items(first) == {"Paneer Tikka": 1}
+    emptied = await chat("undo")
+    assert emptied["cart"]["items"] == [] and emptied["preview"] is None
+    router.next_call = ("add_to_cart", {"dish_id": tikka_id, "quantity": 1})
+    assert items(await chat("Ek Paneer Tikka order kar do")) == {"Paneer Tikka": 1}
+    for question in ("What is ETA?", "Tell me about delivery", "Can I edit my cart?", "Thanks for the info"):
+        await chat(question)
+    assert items(await chat("double the quantity of Paneer Tikka")) == {"Paneer Tikka": 2}
+    assert items(await chat("Paneer Tikka aadha kar do")) == {"Paneer Tikka": 1}
+    assert items(await chat("add one Paneer Butter Masala")) == {"Paneer Tikka": 1, "Paneer Butter Masala": 1}
+
+    ambiguous = await chat("double paneer and add one Butter Naan")
+    assert ambiguous["clarification"] and ambiguous["preview"] is None
+    assert "Paneer Tikka" in ambiguous["reply"] and "Paneer Butter Masala" in ambiguous["reply"]
+    assert items(await chat("Paneer Tikka")) == {"Paneer Tikka": 2, "Paneer Butter Masala": 1, "Butter Naan": 1}
+
+    failed_batch = await chat("remove Butter Naan and add Imaginary Dish")
+    assert failed_batch["clarification"] and failed_batch["preview"] is None
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert any(line.dish_id == "naan" for line in (await service.view_cart(db, user)).cart.items)
+
+    updated = await chat("remove Butter Naan and set Paneer Tikka to 3 and replace Paneer Butter Masala with Dal Makhani")
+    assert items(updated) == {"Paneer Tikka": 3, "Dal Makhani": 1}
+    batch_undone = await chat("undo")
+    assert items(batch_undone) == {"Paneer Tikka": 2, "Paneer Butter Masala": 1, "Butter Naan": 1}
+    updated = await chat("remove Butter Naan and set Paneer Tikka to 3 and replace Paneer Butter Masala with Dal Makhani")
+    assert items(updated) == {"Paneer Tikka": 3, "Dal Makhani": 1}
+    odd = await chat("reduce Paneer Tikka to half")
+    assert odd["clarification"] and "1 or 2" in odd["reply"] and odd["preview"] is None
+    assert items(await chat("2")) == {"Paneer Tikka": 2, "Dal Makhani": 1}
+    restored = await chat("undo the last cart change")
+    assert items(restored) == {"Paneer Tikka": 3, "Dal Makhani": 1}
+
+    assert "no cart change to undo" in (await chat("undo", session="another-chat"))["reply"].lower()
+    assert items(await chat("add Butter Naan")) == {"Paneer Tikka": 3, "Dal Makhani": 1, "Butter Naan": 1}
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        await service.add_to_cart(db, user, AddToCartInput(dish_id="naan"))
+    outdated = await chat("undo")
+    assert "cart changed" in outdated["reply"].lower() and outdated["preview"] is None
+
+
+async def test_relative_cart_edit_uses_semantic_memory_after_recent_history_rolls_over(workspace_db, monkeypatch):
+    factory, user_id, restaurant_id, dish_id = workspace_db
+    monkeypatch.setattr(session_memory, "get_settings", lambda: Settings(
+        _env_file=None, session_embeddings_enabled=True,
+    ))
+
+    async def embed(text, *, query):
+        return [1.0, 0.0] if query or "I prefer Paneer meal" in text else [0.0, 1.0]
+
+    monkeypatch.setattr(session_memory, "embed", embed)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    agent = genie.GenieAgent(ScriptedRouter())
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        db.add(Dish(id="naan", restaurant_id=restaurant_id, name="Butter Naan", price=65, is_veg=True))
+        await db.commit()
+        for item_id in (dish_id, "naan"):
+            assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=item_id))).ok
+
+    first = await _turn(agent, factory, user_id, "I prefer Paneer meal at lunch")
+    session_id = first["conversation_id"]
+    for _ in range(session_memory.RECENT_TURNS):
+        await _turn(agent, factory, user_id, "show my cart", conversation_id=session_id)
+    doubled = await _turn(agent, factory, user_id, "double the same dish", conversation_id=session_id)
+    assert {item["dish_id"]: item["quantity"] for item in doubled["preview"]["cart"]["items"]} == {
+        dish_id: 2, "naan": 1,
+    }
+    assert doubled["order"] is None
 
 
 @pytest.mark.parametrize("message", [

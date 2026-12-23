@@ -87,7 +87,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 async def init_db() -> None:
@@ -111,11 +111,17 @@ async def init_db() -> None:
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_max_total FLOAT"))
         if "cart_restrictions" not in user_columns:
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_restrictions JSON"))
+        if "cart_revision" not in user_columns:
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_revision INTEGER NOT NULL DEFAULT 0"))
         chat_columns = {column["name"] for column in inspector.get_columns("chat_conversations")}
         if "checkout_offer" not in chat_columns:
             sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN checkout_offer JSON"))
         if "safety_preferences" not in chat_columns:
             sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN safety_preferences JSON"))
+        if "cart_undo" not in chat_columns:
+            sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN cart_undo JSON"))
+        if "cart_edit_question" not in chat_columns:
+            sync_conn.execute(text("ALTER TABLE chat_conversations ADD COLUMN cart_edit_question JSON"))
         if "open_hours" not in {column["name"] for column in inspector.get_columns("restaurants")}:
             sync_conn.execute(text("ALTER TABLE restaurants ADD COLUMN open_hours VARCHAR(64)"))
         if inspector.has_table("confirmation_tokens"):

@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     gemini_model: str = "gemini-3-flash-preview"
     gemini_fallback_model: str = "gemini-3.1-flash-lite"
+    session_embeddings_enabled: bool = False
 
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"

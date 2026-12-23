@@ -258,6 +258,10 @@ async def test_schema_version_one_upgrades_existing_users(monkeypatch):
         await session.init_db()
         async with engine.begin() as connection:
             await connection.execute(text("ALTER TABLE users DROP COLUMN token_version"))
+            await connection.execute(text("ALTER TABLE users DROP COLUMN cart_revision"))
+            await connection.execute(text("ALTER TABLE chat_conversations DROP COLUMN cart_undo"))
+            await connection.execute(text("ALTER TABLE chat_conversations DROP COLUMN cart_edit_question"))
+            await connection.execute(text("DROP TABLE chat_memory_turns"))
             await connection.execute(text("UPDATE twiggy_schema_migrations SET version = 1"))
         await session.init_db()
         await session.verify_database_schema()
@@ -265,6 +269,11 @@ async def test_schema_version_one_upgrades_existing_users(monkeypatch):
             fields = (await connection.execute(text("PRAGMA table_info(users)"))).all()
             version = next(field for field in fields if field[1] == "token_version")
             assert version[3] == 1 and version[4].strip("'") == "0"
+            memory_fields = (await connection.execute(text("PRAGMA table_info(chat_memory_turns)"))).all()
+            assert {"user_id", "conversation_id", "turn", "embedding"} <= {field[1] for field in memory_fields}
+            assert "cart_revision" in {field[1] for field in fields}
+            chat_fields = (await connection.execute(text("PRAGMA table_info(chat_conversations)"))).all()
+            assert {"cart_undo", "cart_edit_question"} <= {field[1] for field in chat_fields}
     finally:
         await engine.dispose()
 
