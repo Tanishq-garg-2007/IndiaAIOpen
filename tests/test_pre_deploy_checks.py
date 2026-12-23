@@ -267,3 +267,12 @@ async def test_schema_version_one_upgrades_existing_users(monkeypatch):
             assert version[3] == 1 and version[4].strip("'") == "0"
     finally:
         await engine.dispose()
+
+
+def test_judge_render_cors_adds_only_the_public_frontend():
+    from app.config import Settings
+
+    judge = Settings(_env_file=None, render_external_hostname="twiggy-genie-judge.onrender.com", cors_origins="")
+    other = Settings(_env_file=None, render_external_hostname="somewhere.onrender.com", cors_origins="")
+    assert judge.cors_origin_list == ["https://india-ai-open.vercel.app"]
+    assert other.cors_origin_list == []

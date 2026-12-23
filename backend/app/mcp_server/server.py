@@ -472,6 +472,8 @@ def create_mcp_http_app() -> ASGIApp:
     if _cached_http_app is None:
         settings = get_settings()
         hosts = [host.strip() for host in settings.mcp_allowed_hosts.split(",") if host.strip()]
+        if settings.render_external_hostname:
+            hosts.append(settings.render_external_hostname)
         origins = settings.cors_origin_list
         base = urlsplit(settings.app_base_url)
         if base.netloc:

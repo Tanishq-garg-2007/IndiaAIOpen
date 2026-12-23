@@ -76,7 +76,10 @@ async def root() -> dict[str, str]:
 
 @app.get("/health", tags=["health"])
 async def health() -> dict[str, str]:
-    return {"status": "ok", "service": "twiggy-ai-commerce"}
+    response = {"status": "ok", "service": "twiggy-ai-commerce"}
+    if settings.render_git_commit:
+        response["revision"] = settings.render_git_commit
+    return response
 
 
 app.include_router(auth_router)

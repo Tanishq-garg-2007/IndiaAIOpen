@@ -8,6 +8,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+_JUDGE_RENDER_HOST = "twiggy-genie-judge.onrender.com"
+_JUDGE_FRONTEND_ORIGIN = "https://india-ai-open.vercel.app"
 _DEVELOPMENT_JWT_SECRET = "dev-secret-change-in-production-32-bytes"
 
 
@@ -45,6 +47,8 @@ class Settings(BaseSettings):
 
     app_base_url: str = "http://localhost:8000"
     mcp_in_process: bool = True
+    render_external_hostname: str = ""
+    render_git_commit: str = ""
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
     mcp_allowed_hosts: str = "localhost,localhost:*,127.0.0.1,127.0.0.1:*,[::1],[::1]:*"
     simulator_step_seconds: float = 4.0
@@ -55,7 +59,10 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins = [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        if self.render_external_hostname == _JUDGE_RENDER_HOST and _JUDGE_FRONTEND_ORIGIN not in origins:
+            origins.append(_JUDGE_FRONTEND_ORIGIN)
+        return origins
 
     @property
     def eval_tokens_enabled(self) -> bool:

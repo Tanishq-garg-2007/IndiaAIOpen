@@ -11,7 +11,7 @@ services:
     region: oregon
     runtime: python
     buildCommand: pip install -r backend/requirements.txt
-    startCommand: python -m app.db.migrate && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: python -m app.db.migrate && uvicorn app.main:app --host 0.0.0.0 --port $PORT --forwarded-allow-ips 127.0.0.1,::1
     healthCheckPath: /health
     envVars:
       - key: PYTHONPATH
@@ -73,7 +73,7 @@ services:
       - key: MCP_IN_PROCESS
         value: "true"
       - key: CORS_ORIGINS
-        sync: false
+        value: https://india-ai-open.vercel.app
       - key: SIMULATOR_STEP_SECONDS
         value: "4.0"
       - key: HIGH_VALUE_THRESHOLD_INR
