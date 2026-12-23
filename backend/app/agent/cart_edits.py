@@ -276,6 +276,9 @@ async def edit_cart_turn(
     if not continued and len(before.cart.items) <= 1 and _EXACT_QUANTITY.fullmatch(message.strip()):
         return None
     if any(_UNNAMED_DISH.search(edit.replacement or edit.name) for edit in request):
+        # Let descriptive requests (e.g. "swap paneer for something less spicy") go to the LLM + MCP tool loop.
+        if any(len((edit.replacement or edit.name).split()) > 1 for edit in request if _UNNAMED_DISH.search(edit.replacement or edit.name)):
+            return None
         return EditResult(reply="Which dish would you like? Please tell me its name.", clarification=True)
     if len(request) == 1 and request[0].action == "add" and not before.cart.items and not continued:
         return None

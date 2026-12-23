@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 from starlette.types import ASGIApp
 
 from app.commerce import service as commerce_service
@@ -33,6 +33,7 @@ from app.schemas.contracts import (
     TrackOrderInput,
     TrackOrderOutput,
     ViewCartOutput,
+    normalize_diet_value,
 )
 
 mcp = MCPServer(
@@ -71,7 +72,7 @@ async def search_restaurants(
     include_matching_dishes: bool = True,
     city: str | None = None,
     cuisine: str | None = None,
-    diet: DietType | None = None,
+    diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
     max_price: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     max_total: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     quantity: Annotated[int, Field(ge=1, le=20)] = 1,
@@ -120,7 +121,7 @@ async def search_restaurants(
 async def get_menu(
     restaurant_id: str,
     query: str | None = None,
-    diet: DietType | None = None,
+    diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
     max_price: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     max_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
@@ -169,7 +170,7 @@ async def add_to_cart(
     max_total: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     max_eta_min: Annotated[int | None, Field(gt=0)] = None,
     exclude_allergens: list[str] | None = None,
-    diet: DietType | None = None,
+    diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
 ) -> AddToCartOutput:
     params = AddToCartInput(
         dish_id=dish_id,
@@ -213,7 +214,7 @@ async def preview_order(
     max_total: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None,
     max_eta_min: Annotated[int | None, Field(gt=0)] = None,
     exclude_allergens: list[str] | None = None,
-    diet: DietType | None = None,
+    diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
 ) -> PreviewOrderOutput:
     params = PreviewOrderInput(
         address=address,
@@ -305,6 +306,8 @@ def create_mcp_http_app() -> ASGIApp:
             origins.append(f"{base.scheme}://{base.netloc}")
         if settings.app_env != "production":
             origins.extend(["http://localhost:*", "http://127.0.0.1:*"])
+        else:
+            origins.extend(["http://localhost:6274", "http://127.0.0.1:6274"])
         _cached_http_app = _MCPBearerAuthMiddleware(
             mcp.streamable_http_app(
                 streamable_http_path="/mcp",

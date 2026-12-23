@@ -35,6 +35,7 @@ CITY_ALIASES: dict[str, str] = {
     "madras": "Chennai",
     "poona": "Pune",
     "hyd": "Hyderabad",
+    "delhi ncr": "Delhi",
 }
 
 _DIET_ALIASES: dict[str, str] = {
@@ -63,6 +64,8 @@ _DIET_ALIASES: dict[str, str] = {
 def normalize_city(city: str) -> str:
     """Normalize common Indian city aliases to canonical seeded city names."""
     cleaned = (city or "").strip()
+    if cleaned.lower().endswith(", india"):
+        cleaned = cleaned[:-7].strip()
     if not cleaned:
         return "Bengaluru"
     low = cleaned.lower()
@@ -101,6 +104,7 @@ class GuardrailError(BaseModel):
         "EMPTY_CART",
         "NOT_FOUND",
         "CANNOT_CANCEL",
+        "QUANTITY_LIMIT",
     ]
     message: str
     details: dict[str, Any] = Field(default_factory=dict)

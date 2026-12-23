@@ -132,7 +132,7 @@ def is_ambiguous_request(message: str, has_history: bool = False) -> bool:
         return False
     if _ALLERGEN_REQUEST_RE.search(text) and _MEAL_TERMS.intersection(text.lower().split()):
         return False
-    if re.search(r"\bspicy\b", text, re.I) and _PRICE_CAP_RE.search(text) and _ETA_CAP_RE.search(text):
+    if re.search(r"\b(?:spicy|mild|light|lunch|dinner|breakfast|brunch)\b", text, re.I) and (_PRICE_CAP_RE.search(text) or _ETA_CAP_RE.search(text)):
         return False
     stripped = _ETA_CAP_RE.sub("", _PRICE_CAP_RE.sub("", text))
     if re.search(r"[\u0900-\u097f]", stripped):

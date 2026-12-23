@@ -112,6 +112,8 @@ async def import_group_to_host_cart(
     existing_items = list(existing_res.scalars().all())
     if replace_existing:
         await db.execute(delete(CartItem).where(CartItem.user_id == host.id))
+        host.cart_max_total = None
+        host.cart_restrictions = None
         existing_items = []
     else:
         other_rest_ids = {

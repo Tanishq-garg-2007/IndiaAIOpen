@@ -69,6 +69,8 @@ async def create_group(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/group/{code}", response_model=GroupOrderView)
@@ -198,7 +200,8 @@ async def add_group_item(
         raise HTTPException(status_code=403, detail=err.message)
     if err and err.code == "ALLERGEN_BLOCK":
         err = GuardrailError(code="ALLERGEN_BLOCK", message="The dish conflicts with a group allergy restriction.")
-    public_view = _public_group(view) if view is not None else None
+    is_host = bool(host_user_id and view is not None and host_user_id == view.host_user_id)
+    public_view = _public_group(view, host=is_host) if view is not None else None
     return AddGroupItemResponse(ok=err is None, group=public_view, error=err)
 
 
@@ -221,3 +224,5 @@ async def remove_group_member(
         return _public_group(await service.remove_group_member(db, user, code, member_id), host=True)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

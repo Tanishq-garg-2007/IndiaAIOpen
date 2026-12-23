@@ -284,7 +284,7 @@ async def voice_turn(
             audio_b64 = base64.b64encode(tts_bytes).decode("ascii")
         except Exception as exc:
             logger.warning("TTS failed in voice turn: %s", exc)
-            tts_error = str(exc)
+            tts_error = "Voice synthesis is temporarily unavailable."
 
     total_turn_ms = round((time.perf_counter() - turn_t0) * 1000.0, 2)
     telem = dict(genie_result.get("telemetry") or {})
@@ -329,6 +329,7 @@ async def voice_turn(
         "turn_limit": genie_result.get("turn_limit"),
         "tool_trace": genie_result.get("tool_trace", []),
         "preview": genie_result.get("preview"),
+        "cart": genie_result.get("cart"),
         "reconfirmation_id": genie_result.get("reconfirmation_id"),
         "order": genie_result.get("order"),
         "telemetry": telem,

@@ -220,6 +220,8 @@ async def test_evening_hours_apply_to_add_preview_and_place(client_db, monkeypat
             Dish.restaurant_id == "R010", Dish.is_veg.is_(True), Dish.in_stock.is_(True),
         ))
     assert dish_id
+    from app.config import Settings
+    monkeypatch.setattr(helpers, "get_settings", lambda: Settings(_env_file=None, enforce_open_hours=True))
     def set_time(iso):
         monkeypatch.setattr(helpers, "_current_time", lambda: datetime.fromisoformat(iso))
 

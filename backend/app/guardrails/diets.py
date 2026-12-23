@@ -41,7 +41,11 @@ _JAIN_NEGATION_SUFFIX_RE = re.compile(
 )
 
 
-_MEAT_TERM_ALT = r"(?:chicken|mutton|lamb|beef|pork|bacon|ham|prawn|shrimp|crab|lobster|fish|salmon|tuna|anchovy|squid|keema|pepperoni|salami|sausage)"
+_MEAT_TERM_ALT = (
+    r"(?:chicken|mutton|lamb|beef|pork|bacon|ham|prawn|prawns|shrimp|shrimps|crab|lobster|"
+    r"fish|salmon|tuna|anchovy|squid|calamari|oyster|mussel|clam|keema|pepperoni|salami|sausage|"
+    r"duck|turkey|meat|seafood|murgh|murg|gosht|machli|macchi|jhinga|chingri|pomfret|surmai|rohu)"
+)
 _MEAT_FORBIDDEN_RE = re.compile(rf"\b{_MEAT_TERM_ALT}\b", re.IGNORECASE)
 _SAFE_MEAT_COMPOUND_RE = re.compile(
     r"\b(?:veg|vegetarian|soya|soy|mock|plant[- ]based|tofu|paneer|jackfruit)\s+(?:chicken|mutton|fish|keema|pepperoni|sausage|bacon|ham)\b"
