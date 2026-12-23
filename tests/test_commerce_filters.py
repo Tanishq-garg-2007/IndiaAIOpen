@@ -212,7 +212,8 @@ async def test_restaurant_queries_validate_diet_and_spice_ranges(client_db, suff
 
 async def test_evening_hours_apply_to_add_preview_and_place(client_db, monkeypatch):
     client, factory = client_db
-    auth = await eval_user(client)
+    issued = await client.post("/api/eval/token", json={"diet": "veg", "city": "Hyderabad"})
+    auth = headers(issued.json()["token"])
     from app.db.models import Dish
     async with factory() as db:
         dish_id = await db.scalar(select(Dish.id).where(

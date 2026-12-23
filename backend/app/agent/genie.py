@@ -1237,6 +1237,13 @@ class GenieAgent:
                         if candidate:
                             exec_args = {"dish_id": exec_args["dish_id"], "quantity": single_request.quantity}
 
+                        if exec_name == "place_order" and explicit_confirm:
+                            last_step_tool_indices.add(len(messages))
+                            messages.append({
+                                "role": "tool", "tool_call_id": tc.id,
+                                "content": '{"ok":false,"error":"There is no active checkout offer for this turn."}',
+                            })
+                            continue
                         if exec_name == "place_order":
                             exec_name = "preview_order"
                             exec_args = {}
