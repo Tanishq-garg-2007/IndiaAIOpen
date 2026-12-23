@@ -104,8 +104,12 @@ async def test_production_eval_token_is_opt_in_and_short_lived(client, monkeypat
 async def test_public_login_throttle_and_private_telemetry(client, monkeypatch):
     monkeypatch.setattr(rate_limit, "_counts", {})
     monkeypatch.setattr(rate_limit, "monotonic", lambda: 120.0)
-    for _ in range(12):
-        failed = await client.post("/api/auth/login", json={"email": "absent@test.example", "password": "wrong"})
+    for attempt in range(12):
+        failed = await client.post(
+            "/api/auth/login",
+            headers={"X-Forwarded-For": f"192.0.2.{attempt + 1}"},
+            json={"email": f"absent{attempt}@test.example", "password": "wrong"},
+        )
         assert failed.status_code == 401
     throttled = await client.post("/api/auth/login", json={"email": "absent@test.example", "password": "wrong"})
     assert throttled.status_code == 429 and "retry-after" in throttled.headers

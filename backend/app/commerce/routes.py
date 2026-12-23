@@ -9,7 +9,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
+from typing import Annotated
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import get_current_user, get_user_from_token
@@ -39,6 +40,7 @@ from app.schemas.contracts import (
     TrackOrderInput,
     TrackOrderOutput,
     ViewCartOutput,
+    normalize_diet_value,
 )
 
 router = APIRouter(prefix="/api", tags=["commerce"])
@@ -83,6 +85,13 @@ class AddGroupItemResponse(BaseModel):
     error: GuardrailError | None = None
 
 
+def _query_filters(model, **kwargs):
+    try:
+        return model(**kwargs)
+    except ValidationError as exc:
+        raise HTTPException(422, detail=exc.errors(include_context=False, include_url=False)) from exc
+
+
 def _parse_allergens(values: list[str] | None) -> list[str]:
     if not values:
         return []
@@ -108,7 +117,7 @@ async def list_restaurants(
     dish_query: str | None = None,
     city: str | None = None,
     cuisine: str | None = None,
-    diet: str | None = None,
+    diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
     max_price: float | None = Query(default=None, gt=0),
     max_total: float | None = Query(default=None, gt=0),
     quantity: int = Query(default=1, ge=1, le=20),
@@ -122,7 +131,7 @@ async def list_restaurants(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SearchRestaurantsOutput:
-    params = SearchRestaurantsInput(
+    params = _query_filters(SearchRestaurantsInput,
         query=query,
         restaurant_query=restaurant_query,
         dish_query=dish_query,
@@ -147,7 +156,7 @@ async def list_restaurants(
 async def restaurant_menu(
     restaurant_id: str,
     query: str | None = None,
-    diet: str | None = None,
+    diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
     max_price: float | None = Query(default=None, gt=0),
     min_spice: int | None = Query(default=None, ge=0, le=5),
     max_spice: int | None = Query(default=None, ge=0, le=5),
@@ -157,7 +166,7 @@ async def restaurant_menu(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> GetMenuOutput:
-    params = GetMenuInput(
+    params = _query_filters(GetMenuInput,
         restaurant_id=restaurant_id,
         query=query,
         diet=diet,

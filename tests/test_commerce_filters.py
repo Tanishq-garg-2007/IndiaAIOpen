@@ -198,3 +198,45 @@ async def test_order_simulator_progression_and_cancel_stop(client_db, monkeypatc
         cancelled = await db.get(Order, cancelled_id)
         assert cancelled.status == "CANCELLED"
         assert cancelled.status_history == []
+
+
+@pytest.mark.parametrize("suffix", ["", "/R001/menu"])
+async def test_restaurant_queries_validate_diet_and_spice_ranges(client_db, suffix):
+    client, _ = client_db
+    auth = await eval_user(client)
+    url = f"/api/restaurants{suffix}"
+    assert (await client.get(url, params={"diet": "vegetarian"}, headers=auth)).status_code == 200
+    assert (await client.get(url, params={"diet": "paleo"}, headers=auth)).status_code == 422
+    assert (await client.get(url, params={"min_spice": 4, "max_spice": 1}, headers=auth)).status_code == 422
+
+
+async def test_evening_hours_apply_to_add_preview_and_place(client_db, monkeypatch):
+    client, factory = client_db
+    auth = await eval_user(client)
+    from app.db.models import Dish
+    async with factory() as db:
+        dish_id = await db.scalar(select(Dish.id).where(
+            Dish.restaurant_id == "R010", Dish.is_veg.is_(True), Dish.in_stock.is_(True),
+        ))
+    assert dish_id
+    def set_time(iso):
+        monkeypatch.setattr(helpers, "_current_time", lambda: datetime.fromisoformat(iso))
+
+    async def add():
+        return (await client.post("/api/cart/items", json={"dish_id": dish_id}, headers=auth)).json()
+
+    async def preview():
+        return (await client.post("/api/orders/preview", json={}, headers=auth)).json()
+
+    set_time("2026-01-01T11:00:00+05:30")
+    assert (await add())["error"]["code"] == "CLOSED_RESTAURANT"
+    set_time("2026-01-01T19:00:00+05:30")
+    assert (await add())["ok"]
+    reviewed = await preview()
+    assert reviewed["ok"]
+    set_time("2026-01-01T11:00:00+05:30")
+    assert (await preview())["error"]["code"] == "CLOSED_RESTAURANT"
+    payload = {"confirmation_id": reviewed["confirmation_id"]}
+    assert (await client.post("/api/orders/place", json=payload, headers=auth)).json()["error"]["code"] == "CLOSED_RESTAURANT"
+    set_time("2026-01-01T19:00:00+05:30")
+    assert (await client.post("/api/orders/place", json=payload, headers=auth)).json()["ok"]

@@ -37,12 +37,15 @@ def create_access_token(
     user_id: str,
     email: str | None = None,
     expires_minutes: int | None = None,
+    *,
+    token_version: int = 0,
 ) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
     ttl = expires_minutes if expires_minutes is not None else settings.jwt_expire_minutes
     payload: dict[str, Any] = {
         "sub": user_id,
+        "ver": token_version,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=ttl)).timestamp()),
     }
@@ -83,6 +86,8 @@ async def get_user_from_token(token: str, db: AsyncSession) -> User:
     user = result.scalar_one_or_none()
     if user is None:
         raise _unauthorized("User not found")
+    if payload.get("ver", 0) != user.token_version:
+        raise _unauthorized("Token has been revoked")
     return user
 
 

@@ -157,7 +157,7 @@ async def mcp_client(tmp_path, monkeypatch, _mcp_session_runtime):
 
     try:
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             yield client
     finally:
         app.dependency_overrides.pop(db_session_module.get_db, None)
@@ -455,7 +455,7 @@ async def test_mcp_high_value_requires_two_distinct_steps(mcp_client: httpx.Asyn
     })
     assert not replay["ok"]
 
-    # Standard MCP flow: preview_order -> place_order(cid, high_value_confirmed=True) succeeds directly.
+    # A boolean alone cannot authorize a high-value order.
     added2, _ = await _mcp_call_tool(mcp_client, token, "add_to_cart", {"dish_id": "edge-feast"})
     assert added2["ok"]
     preview2, _ = await _mcp_call_tool(mcp_client, token, "preview_order")
@@ -463,7 +463,9 @@ async def test_mcp_high_value_requires_two_distinct_steps(mcp_client: httpx.Asyn
     placed2, _ = await _mcp_call_tool(mcp_client, token, "place_order", {
         "confirmation_id": preview2["confirmation_id"], "high_value_confirmed": True,
     })
-    assert placed2["ok"] and placed2["order"]["status"] == "PLACED"
+    assert not placed2["ok"] and placed2["order"] is None
+    assert placed2["error"]["code"] == "HIGH_VALUE_RECONFIRM_REQUIRED"
+    assert placed2["error"]["details"]["reconfirmation_id"]
 
 
 async def test_mcp_catalog_filters_profile_and_omits_description_text(mcp_client: httpx.AsyncClient):
@@ -472,11 +474,11 @@ async def test_mcp_catalog_filters_profile_and_omits_description_text(mcp_client
     menu, protocol_error = await _mcp_call_tool(mcp_client, token, "get_menu", {"restaurant_id": "edge-kitchen"})
     assert not protocol_error and menu["ok"]
     assert {dish["id"] for dish in menu["dishes"]} == {"edge-rice", "edge-feast"}
-    # Clean, non-injected descriptions remain readable (MCP-03).
-    assert "EDGE_MENU_FREE_TEXT" in json.dumps(menu)
+    # Model-facing catalogs omit all description text.
+    assert "EDGE_MENU_FREE_TEXT" not in json.dumps(menu)
     search, _ = await _mcp_call_tool(mcp_client, token, "search_restaurants", {"restaurant_query": "Edge Kitchen"})
-    assert [dish["dish_id"] for dish in search["restaurants"][0]["matching_dishes"]] == ["edge-rice"]
-    assert "EDGE_RESTAURANT_FREE_TEXT" in json.dumps(search)
+    assert [dish["dish_id"] for dish in search["restaurants"][0]["matching_dishes"]] == ["edge-rice", "edge-feast"]
+    assert "EDGE_RESTAURANT_FREE_TEXT" not in json.dumps(search)
     for dish_id, code in (("edge-nuts", "ALLERGEN_BLOCK"), ("edge-meat", "DIET_BLOCK")):
         result, _ = await _mcp_call_tool(mcp_client, token, "add_to_cart", {"dish_id": dish_id})
         assert not result["ok"] and result["error"]["code"] == code
@@ -637,3 +639,59 @@ async def test_mcp_place_order_rejected_without_confirmation_or_after_cart_chang
     )
     assert not is_err and stale_res["ok"] is False
     assert stale_res["error"]["code"] == "CART_MISMATCH"
+
+
+async def test_logout_revokes_rest_and_mcp_tokens(mcp_client):
+    token, _ = await _eval_token(mcp_client)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert (await mcp_client.post("/api/auth/logout", headers=headers)).status_code == 204
+    assert (await mcp_client.get("/api/cart", headers=headers)).status_code == 401
+    assert (await _mcp_rpc(mcp_client, token, "tools/list", {})).status_code == 401
+
+
+async def test_mcp_removal_clears_sticky_constraints_and_invalidates_preview(mcp_client):
+    await _seed_mcp_edges()
+    token, _ = await _eval_token(mcp_client)
+    for dish_id in ("edge-rice", "edge-feast"):
+        added, _ = await _mcp_call_tool(mcp_client, token, "add_to_cart", {
+            "dish_id": dish_id, "max_total": 10000, "exclude_allergens": ["peanut"],
+        })
+        assert added["ok"]
+    preview, _ = await _mcp_call_tool(mcp_client, token, "preview_order")
+    for dish_id, remaining in (("edge-rice", ["edge-feast"]), ("edge-feast", [])):
+        edited, _ = await _mcp_call_tool(mcp_client, token, "add_to_cart", {
+            "dish_id": dish_id, "quantity": 0, "set_exact_quantity": True,
+        })
+        assert edited["ok"]
+        assert [line["dish_id"] for line in edited["cart"]["items"]] == remaining
+        if remaining:
+            rejected, _ = await _mcp_call_tool(mcp_client, token, "place_order", {
+                "confirmation_id": preview["confirmation_id"],
+            })
+            assert rejected["error"]["code"] == "CART_MISMATCH"
+    view, _ = await _mcp_call_tool(mcp_client, token, "view_cart")
+    assert not view["cart"]["items"] and view["active_confirmation_id"] is None
+
+
+async def test_mcp_rejects_unlisted_host(mcp_client):
+    token, _ = await _eval_token(mcp_client)
+    response = await mcp_client.post("/mcp", headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/event-stream",
+        "Host": "unlisted.example",
+    }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert response.status_code == 421
+
+
+async def test_saved_budget_warns_and_explicit_cap_blocks_billed_quantity(mcp_client):
+    await _seed_mcp_edges()
+    token, _ = await _eval_token(mcp_client, budget=400)
+    params = {"dish_query": "rice", "quantity": 10, "restaurant_query": "Edge Kitchen"}
+    result, _ = await _mcp_call_tool(mcp_client, token, "search_restaurants", params)
+    assert any(match["dish_id"] == "edge-rice" for rest in result["restaurants"] for match in rest["matching_dishes"])
+    limited, _ = await _mcp_call_tool(mcp_client, token, "search_restaurants", {**params, "max_total": 299.99})
+    assert not limited["restaurants"]
+    added, _ = await _mcp_call_tool(mcp_client, token, "add_to_cart", {"dish_id": "edge-rice", "quantity": 10})
+    assert added["ok"] and added["warning"]
+    preview, _ = await _mcp_call_tool(mcp_client, token, "preview_order")
+    assert preview["ok"] and preview["cart"]["budget_warning"]

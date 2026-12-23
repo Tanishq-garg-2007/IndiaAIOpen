@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+from urllib.parse import urlsplit
 from typing import Annotated, Any
 
 from fastapi import HTTPException
@@ -23,7 +24,6 @@ from app.commerce import service as commerce_service
 from app.config import get_settings
 from app.db.models import User
 from app.db.session import AsyncSessionLocal
-from app.guardrails.sanitizer import sanitize_text
 from app.schemas.contracts import (
     AddToCartInput,
     AddToCartOutput,
@@ -78,7 +78,7 @@ async def _load_authenticated_user(db) -> User:
     description=(
         "Search by general query, exact restaurant_query, dish_query, city, cuisine, diet, max price, min rating, "
         "min/max spice, max ETA, excluded allergens, and open status. Matching dishes are "
-        "in stock, compatible with the profile, and within the billed limit for quantity."
+        "in stock and compatible with the profile. Explicit billed limits apply to the requested quantity."
     ),
 )
 async def search_restaurants(
@@ -123,8 +123,7 @@ async def search_restaurants(
         user = await _load_authenticated_user(db)
         output = await commerce_service.search_restaurants(db, user, params)
     for restaurant in output.restaurants:
-        if restaurant.injection_sanitized:
-            restaurant.description_untrusted = ""
+        restaurant.description_untrusted = ""
     return output
 
 
@@ -144,7 +143,7 @@ async def get_menu(
     min_spice: Annotated[int | None, Field(ge=0, le=5)] = None,
     max_eta_min: Annotated[int | None, Field(gt=0)] = None,
     exclude_allergens: list[str] | None = None,
-    limit: Annotated[int, Field(ge=1, le=50)] = 15,
+    limit: Annotated[int, Field(ge=1, le=50)] = 50,
 ) -> GetMenuOutput:
     params = GetMenuInput(
         restaurant_id=restaurant_id,
@@ -163,13 +162,10 @@ async def get_menu(
             output = await commerce_service.get_menu(db, user, params, profile_safe_only=True)
         except LookupError as exc:
             return GetMenuOutput(ok=False, error=GuardrailError(code="NOT_FOUND", message=str(exc)))
-    if output.restaurant and output.restaurant.injection_sanitized:
+    if output.restaurant:
         output.restaurant.description_untrusted = ""
     for dish in output.dishes:
-        if dish.injection_sanitized:
-            dish.description_untrusted = ""
-        dish.name, sanitized = sanitize_text(dish.name)
-        dish.injection_sanitized = dish.injection_sanitized or sanitized
+        dish.description_untrusted = ""
     return output
 
 
@@ -177,13 +173,13 @@ async def get_menu(
     name="add_to_cart",
     description=(
         "Add a dish or set its quantity. Use replace_dish_id to swap one cart line and keep "
-        "its quantity. The saved budget caps the full cart including tax and delivery. "
-        "A lower max_total becomes the limit for the current cart."
+        "its quantity. Use quantity=0 and set_exact_quantity=True to remove a line. "
+        "The saved budget produces a warning. An explicit max_total caps the full bill, including tax and delivery."
     ),
 )
 async def add_to_cart(
     dish_id: str,
-    quantity: Annotated[int, Field(ge=1, le=20)] = 1,
+    quantity: Annotated[int, Field(ge=0, le=20)] = 1,
     replace_existing: bool = False,
     set_exact_quantity: bool = False,
     replace_dish_id: str | None = None,
@@ -225,7 +221,7 @@ async def view_cart() -> ViewCartOutput:
     description=(
         "Re-validate the user's cart against safety guardrails and issue a single-use "
         "confirmation_id bound to the exact cart hash before placing an order. "
-        "The saved budget applies. Optional max_total and budget_override can only tighten the cap."
+        "The saved budget produces a warning to show before asking for approval. Explicit max_total and budget_override are hard limits."
     ),
 )
 async def preview_order(
@@ -255,7 +251,7 @@ async def preview_order(
     description=(
         "Show the exact preview to the user and wait for their explicit approval before calling. "
         "Place an order using the valid confirmation_id from that approved preview. "
-        "For a high-value order, first call with high_value_confirmed=False. "
+        "For a high-value order, first call without a reconfirmation ID to get a challenge. "
         "Ask the user to confirm again, then send the same preview ID, the reconfirmation_id from the challenge, "
         "and high_value_confirmed=True."
     ),
@@ -474,13 +470,24 @@ def create_mcp_http_app() -> ASGIApp:
     """Return the authenticated Streamable HTTP ASGI app serving `/mcp`."""
     global _cached_http_app
     if _cached_http_app is None:
+        settings = get_settings()
+        hosts = [host.strip() for host in settings.mcp_allowed_hosts.split(",") if host.strip()]
+        origins = settings.cors_origin_list
+        base = urlsplit(settings.app_base_url)
+        if base.netloc:
+            hosts.append(base.netloc)
+            origins.append(f"{base.scheme}://{base.netloc}")
+        if settings.app_env != "production":
+            origins.extend(["http://localhost:*", "http://127.0.0.1:*"])
         _cached_http_app = _MCPBearerAuthMiddleware(
             mcp.streamable_http_app(
                 streamable_http_path="/mcp",
                 json_response=True,
                 stateless_http=True,
                 transport_security=TransportSecuritySettings(
-                    enable_dns_rebinding_protection=False,
+                    enable_dns_rebinding_protection=True,
+                    allowed_hosts=hosts,
+                    allowed_origins=origins,
                 ),
             )
         )

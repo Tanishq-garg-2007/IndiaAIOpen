@@ -41,6 +41,19 @@ PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
     "google/gemma-4-31b-it:free": (0.0, 0.0),
 }
 
+GEMINI_PAID_PRICING_PER_1M_USD = {
+    "gemini-3-flash-preview": (0.50, 3.00),
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+}
+GEMINI_PRICE_SOURCE = "https://aistudio.google.com/docs/pricing"
+GEMINI_PRICE_CHECKED_ON = "2026-12-23"
+
+
+def estimate_gemini_paid_cost(model_id: str, prompt_tokens: int, completion_tokens: int) -> float:
+    input_rate, output_rate = GEMINI_PAID_PRICING_PER_1M_USD.get(model_id, (0.0, 0.0))
+    return (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
+
+
 DEFAULT_TIMEOUT_SECONDS = 12.0
 FALLBACK_TIMEOUT_SECONDS = 15.0
 _BACKOFF_DELAYS = (1.0,)

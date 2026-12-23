@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.commerce.checkout_policy import _cart_budget, _lowest_limit, _merge_cart_restrictions
 from app.commerce.helpers import (
-    _calc_bill, _effective_dish_allergens, _validate_dish_for_user,
+    _calc_bill, _effective_dish_allergens, _safety_desc, _validate_dish_for_user,
     compute_eta_min, haversine_km, restaurant_is_open,
 )
 from app.config import get_settings
@@ -86,10 +86,10 @@ async def _build_cart_state(db: AsyncSession, user: User, *, lock_catalog: bool 
         lines.append(
             CartLine(
                 dish_id=dish.id,
-                dish_name=dish.name,
-                category=dish.category,
+                dish_name=sanitize_text(dish.name)[0] or "Catalog dish",
+                category=sanitize_text(dish.category)[0] or "Main",
                 restaurant_id=rest.id,
-                restaurant_name=rest.name,
+                restaurant_name=sanitize_text(rest.name)[0] or "Catalog restaurant",
                 quantity=qty,
                 unit_price=unit_price,
                 line_total=line_total,
@@ -108,14 +108,14 @@ async def _build_cart_state(db: AsyncSession, user: User, *, lock_catalog: bool 
     budget = _cart_budget(user)
     budget_warning, high_value_required = check_budget(
         total,
-        budget,
+        float(user.budget),
         float(get_settings().high_value_threshold_inr),
     )
 
     return CartState(
         user_id=user.id,
         restaurant_id=restaurant.id,
-        restaurant_name=restaurant.name,
+        restaurant_name=sanitize_text(restaurant.name)[0] or "Catalog restaurant",
         items=lines,
         subtotal=sub,
         delivery_fee=delivery_fee,
@@ -169,6 +169,9 @@ async def add_to_cart(
     user: User,
     params: AddToCartInput,
 ) -> AddToCartOutput:
+    if params.quantity == 0:
+        removed = await remove_from_cart(db, user, params.dish_id)
+        return AddToCartOutput(ok=True, cart=removed.cart, warning=removed.cart.budget_warning)
     await _lock_cart(db, user)
     dish_res = await db.execute(select(Dish).where(Dish.id == params.dish_id))
     dish = dish_res.scalar_one_or_none()
@@ -238,7 +241,14 @@ async def add_to_cart(
         if params.set_exact_quantity:
             matching.quantity = quantity
         else:
-            matching.quantity = min(20, int(matching.quantity) + quantity)
+            combined = int(matching.quantity) + quantity
+            if combined > 20:
+                await db.rollback()
+                await db.refresh(user)
+                return AddToCartOutput(ok=False, error=GuardrailError(
+                    code="QUANTITY_LIMIT", message="A cart line can contain up to 20 portions.",
+                ))
+            matching.quantity = combined
     else:
         db.add(
             CartItem(
@@ -339,7 +349,7 @@ async def _revalidate_cart(
         err = _validate_dish_for_user(user, dish, restaurant)
         if err is not None:
             return err
-        description = sanitize_text(dish.description)[0]
+        description = _safety_desc(dish)
         for requested_diet in requested_diets:
             if err := check_diet_conflict(
                 requested_diet, dish.is_veg, dish.jain_friendly, dish.contains_egg,

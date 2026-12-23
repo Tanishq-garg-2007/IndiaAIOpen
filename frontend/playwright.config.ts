@@ -23,6 +23,7 @@ export default defineConfig({
       env: {
         APP_ENV: 'test',
         ENABLE_EVAL_TOKENS: 'true',
+        ENFORCE_OPEN_HOURS: 'false',
         SIMULATOR_STEP_SECONDS: '0.3',
         DATABASE_URL: process.env.TWIGGY_TEST_DATABASE_URL ?? `sqlite+aiosqlite:///${sqlite}`,
       },

@@ -90,7 +90,7 @@ async def preview_order(
         return PreviewOrderOutput(ok=False, cart=cart, error=err)
 
     threshold = float(get_settings().high_value_threshold_inr)
-    budget_warning, high_value_required = check_budget(cart.total, budget, threshold)
+    budget_warning, high_value_required = check_budget(cart.total, float(user.budget), threshold)
     cart.budget_warning = budget_warning
     cart.high_value_required = high_value_required
     cart.max_total = budget
@@ -192,7 +192,7 @@ async def place_order(
             reconfirmation_id=params.reconfirmation_id,
         )
         if token_err is not None:
-            if token_err.code == "HIGH_VALUE_RECONFIRM_REQUIRED" and not params.high_value_confirmed:
+            if token_err.code == "HIGH_VALUE_RECONFIRM_REQUIRED" and token_err.details.get("reconfirmation_id"):
                 await db.execute(
                     update(ConfirmationToken)
                     .where(ConfirmationToken.id == params.confirmation_id.strip())

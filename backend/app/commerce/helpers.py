@@ -35,6 +35,10 @@ TAX_RATE = 0.05
 _IST = timezone(timedelta(hours=5, minutes=30))
 
 
+def _current_time() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def restaurant_is_open(restaurant: Restaurant, now: datetime | None = None) -> bool:
     if not restaurant.is_open:
         return False
@@ -44,7 +48,7 @@ def restaurant_is_open(restaurant: Restaurant, now: datetime | None = None) -> b
         opens, closes = (time.fromisoformat(value.strip()) for value in restaurant.open_hours.split("-"))
     except ValueError:
         return False
-    local = (now or datetime.now(timezone.utc)).astimezone(_IST).time()
+    local = (now or _current_time()).astimezone(_IST).time()
     if opens == closes:
         return True
     return opens <= local < closes if opens < closes else local >= opens or local < closes
@@ -139,9 +143,9 @@ def _restaurant_to_summary(
     desc, sanitized = sanitize_text(rest.description)
     return RestaurantSummary(
         id=rest.id,
-        name=rname or rest.name,
+        name=rname or "Catalog restaurant",
         city=rest.city,
-        cuisine=rest.cuisine,
+        cuisine=sanitize_text(rest.cuisine)[0] or "Cuisine",
         rating=float(rest.rating),
         prep_time_min=int(rest.prep_time_min),
         eta_min=compute_eta_min(int(rest.prep_time_min), distance),
@@ -195,7 +199,7 @@ def _dish_to_compact_match(dish: Dish, distance_km: float | None = None, quantit
     payload: dict[str, Any] = {
         "dish_id": dish.id,
         "name": name or "Catalog dish",
-        "category": dish.category,
+        "category": sanitize_text(dish.category)[0] or "Main",
         "price": price,
         "rating": float(dish.rating),
         "estimated_total": _calc_bill(price * quantity)[-1],
@@ -218,8 +222,8 @@ def _dish_to_item(dish: Dish, restaurant_name: str = "", distance_km: float | No
         id=dish.id,
         restaurant_id=dish.restaurant_id,
         restaurant_name=restaurant_name,
-        name=dish.name,
-        category=dish.category or "Main",
+        name=sanitize_text(dish.name)[0] or "Catalog dish",
+        category=sanitize_text(dish.category)[0] or "Main",
         price=round(float(dish.price), 2),
         is_veg=bool(dish.is_veg),
         jain_friendly=bool(dish.jain_friendly),

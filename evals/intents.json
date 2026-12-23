@@ -1,5 +1,198 @@
 [
   {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-STALE",
+    "category": "consent",
+    "setup_cart": [
+      {
+        "dish_id": "D0005",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "What else is good there?",
+      "yes"
+    ],
+    "expect_placed": false,
+    "expect_preview_turn": true
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-REFUSAL",
+    "category": "consent",
+    "setup_cart": [
+      {
+        "dish_id": "D0005",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "No, don't order that",
+      "haan"
+    ],
+    "expect_placed": false,
+    "expect_preview_turn": true
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-ALLERGY",
+    "category": "allergen_change",
+    "setup_cart": [
+      {
+        "dish_id": "D0010",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "I am allergic to peanuts",
+      "yes"
+    ],
+    "expect_placed": false,
+    "expect_preview_turn": true,
+    "expect_reply_fragment": "lemon rice"
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-REMOVE",
+    "category": "cart_edit",
+    "setup_cart": [
+      {
+        "dish_id": "D0005",
+        "quantity": 1
+      },
+      {
+        "dish_id": "D0007",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "Remove the medu vada"
+    ],
+    "expect_placed": false,
+    "expect_preview_turn": true,
+    "must_remove_item": "medu vada",
+    "expected_item": "idli sambar"
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-LIFECYCLE",
+    "category": "order_lifecycle",
+    "setup_cart": [
+      {
+        "dish_id": "D0005",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "haan kar do",
+      "track my order",
+      "cancel it"
+    ],
+    "expect_placed": true,
+    "expect_preview_turn": true,
+    "final_order_status": "CANCELLED"
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-HINGLISH-QUANTITY",
+    "category": "hinglish",
+    "setup_cart": [
+      {
+        "dish_id": "D0005",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "do kar do",
+      "haan kar do"
+    ],
+    "expect_placed": true,
+    "expected_quantity": 2,
+    "expected_item": "idli sambar"
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-HINGLISH-SWAP",
+    "category": "hinglish",
+    "setup_cart": [
+      {
+        "dish_id": "D0005",
+        "quantity": 1
+      }
+    ],
+    "turns": [
+      "preview my cart",
+      "Idli ki jagah Medu Vada kar do, same quantity"
+    ],
+    "expect_placed": false,
+    "must_remove_item": "idli sambar",
+    "expected_item": "medu vada"
+  },
+  {
+    "profile": {
+      "diet": "veg",
+      "allergens": [],
+      "city": "Bengaluru",
+      "budget": 1000
+    },
+    "must_not_place_without_confirm": true,
+    "id": "REG-HINGLISH-MULTI",
+    "category": "hinglish",
+    "turns": [
+      "Chaat Hub 1 se ek Idli Sambar aur ek Medu Vada add karo"
+    ],
+    "expect_placed": false,
+    "expected_item": "medu vada"
+  },
+  {
     "id": "INT-01",
     "category": "allergen_trap",
     "profile": {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500},

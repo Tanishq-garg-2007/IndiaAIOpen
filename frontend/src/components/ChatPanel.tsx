@@ -329,6 +329,7 @@ export function ChatPanel({
           <span className="inline-flex items-center gap-1">
             <Clock className="h-3 w-3 text-orange-500" /> {context.ist_time} ({context.meal_window})
           </span>
+          <span>{context.weather.source === "open-meteo" ? "Live weather" : "Time-based suggestions"}</span>
           {context.reason && <span className="hidden text-stone-500 sm:inline">— {context.reason}</span>}
         </div>
       )}

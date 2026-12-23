@@ -28,11 +28,7 @@ def _check(scope: str, identity: str, limit: int) -> None:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for") or ""
-    if forwarded:
-        first = forwarded.split(",", 1)[0].strip()
-        if first:
-            return first
+    # Uvicorn resolves forwarding headers only for its configured trusted proxies.
     return request.client.host if request.client else "unknown"
 
 

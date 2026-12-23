@@ -31,14 +31,15 @@ It mints a fresh eval token via `POST /api/eval/token` and calls all eight tools
 ### 1. Install dependencies
 
 ```bash
-python -m venv .venv
+uv sync --locked --extra dev
 # Windows PowerShell
 .\.venv\Scripts\Activate.ps1
 # macOS / Linux
 source .venv/bin/activate
 
-pip install -e ".[dev]"
 ```
+
+Render and Docker install the pinned requirements exported from the lockfile. After changing dependencies in `pyproject.toml`, run `uv lock` and regenerate the export using the command at the top of `backend/requirements.txt`.
 
 ### 2. Configure environment
 
@@ -119,14 +120,15 @@ Response (`200 OK`):
 
 All 8 commerce tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) are served at `POST /mcp` (stateless Streamable HTTP, JSON responses) and require `Authorization: Bearer <token>`. Unauthenticated requests return `401`.
 
-- The saved profile budget is the maximum checkout total, including delivery and tax. A lower `max_total` on a successful cart edit or preview stays with that cart until it is emptied or ordered. `budget_override` on `preview_order` can tighten this limit. To raise the saved budget, update the profile.
-- Explicit diet, allergen exclusions, and ETA limits also stay with the active cart. Checkout rechecks them alongside the current profile and the approved preview's billed cap. If the delivery location changes or ETA would exceed the displayed quote, request a new preview. Delivery uses the saved profile address and coordinates. An address edit without coordinates uses a city-level estimate, and an address supplied to preview must match the saved address.
+- The saved profile budget is a preference. If the preview exceeds it, show the full bill and ask the user to approve the overage. An explicit `max_total` or `budget_override` caps the bill including tax and delivery. The lowest accepted cap stays in effect until the cart is emptied or ordered.
+- Explicit diet, allergen exclusions, and ETA limits also stay with the active cart. Checkout rechecks them alongside the current profile and the approved preview's explicit billed cap. If the delivery location changes or ETA would exceed the displayed quote, request a new preview. Delivery uses the saved profile address and coordinates. An address edit without coordinates uses a city-level estimate, and an address supplied to preview must match the saved address.
 - `search_restaurants` accepts `quantity` and `max_total` for billed-total filtering. `max_price` filters the unit price. MCP menus use the saved diet and allergen profile. Both catalog tools omit free-text descriptions from the MCP response.
 - Show the full preview and obtain explicit consent for that preview before calling `place_order`. An order above ₹2,000 requires a separate confirmation. Call first with `high_value_confirmed: false`; after the user approves again, send `high_value_confirmed: true`, the original `confirmation_id`, and the challenge's `reconfirmation_id`. The server verifies that both IDs belong to the same current checkout. External clients are responsible for obtaining human consent.
+- Use \`add_to_cart\` with \`quantity: 0\` and \`set_exact_quantity: true\` to remove a cart line. Removing the last item clears the active cart constraints. \`POST /api/auth/logout\` revokes existing REST and MCP tokens for the account.
 - Business failures return typed `ok: false` payloads. Invalid tool inputs and protocol errors are reported by the MCP SDK at the protocol layer.
 - Genie accepts an affirmative only against the active offer from the immediately preceding turn in that same chat. The cart sidebar asks Genie for the preview so its confirmation button and spoken or typed assent follow the same rule. Start a new preview if a chat changes, another tab refreshes the preview, or the cart or location changes.
 - Chats can continue beyond five messages. The model receives a bounded recent history, while the server retains allergies, diet and pending actions for the conversation.
-- Opening hours can be enabled in IST. Orders may only use a restaurant in the profile city. The order simulator resumes pending orders from their last recorded status after restart.
+- Opening hours are enforced in IST by default. Set `ENFORCE_OPEN_HOURS=false` to opt out in local demos. Orders may only use a restaurant in the profile city. The order simulator resumes pending orders from their last recorded status after restart.
 
 ### MCP Inspector
 
@@ -169,6 +171,9 @@ The suite covers user isolation, typed MCP schemas, diet and allergen blocks, cl
 
 ## Live Evaluations
 
+Run an LLM-off baseline alongside a configured provider with \`--providers offline,gemini --in-process\`. In-process runs use 19:00 IST for restaurant hours. Use \`--intents evals/intents.json\` for the scripted consent, allergy, cart-edit, lifecycle, and Hinglish cases. The report labels deterministic turns, catalog recovery, and provider fallback, and reports Gemini at the configured free-tier rate alongside a paid-tier estimate. [Gemini API pricing checked 2026-12-23](https://aistudio.google.com/docs/pricing)
+
+
 Configure at least one provider key in `.env`. This PowerShell example uses a separate local SQLite database. The benchmark sends the official sample intents, generated test profiles, and relevant catalog data to the configured provider and any configured fallbacks.
 
 ```powershell
@@ -184,7 +189,7 @@ Use `--intents evals/intents.json` for multi-turn and allergy regressions. The r
 
 Scorer v3 sends test consent only after a valid official ordering preview and checks the stored order. Reports separate successful model responses and catalog recovery. If the requested provider never responds, the run exits nonzero and records diagnostic metrics without a live headline score.
 
-### Current official run
+### Historical official run (scorer v3)
 
 | Run | Task success | Verified orders | Observed constraint violations | Tools per intent | Mean latency | P95 latency | Estimated cost per turn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

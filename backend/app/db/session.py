@@ -87,7 +87,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 async def init_db() -> None:
@@ -105,6 +105,8 @@ async def init_db() -> None:
         Base.metadata.create_all(sync_conn)
         inspector = inspect(sync_conn)
         user_columns = {column["name"] for column in inspector.get_columns("users")}
+        if "token_version" not in user_columns:
+            sync_conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"))
         if "cart_max_total" not in user_columns:
             sync_conn.execute(text("ALTER TABLE users ADD COLUMN cart_max_total FLOAT"))
         if "cart_restrictions" not in user_columns:

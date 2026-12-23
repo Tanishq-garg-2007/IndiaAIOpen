@@ -245,3 +245,25 @@ def test_eval_does_not_credit_generic_reply_as_ordering_success():
     result = run_evals._evaluate_intent(row, [{"reply": "Sure, would you like me to confirm?"}])
     assert not result["task_success"]
     assert "EXPECTED_CART_PREVIEW_MISSING" in result["assertions_failed"]
+
+
+async def test_schema_version_one_upgrades_existing_users(monkeypatch):
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from app.db import session
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    monkeypatch.setattr(session, "engine", engine)
+    try:
+        await session.init_db()
+        async with engine.begin() as connection:
+            await connection.execute(text("ALTER TABLE users DROP COLUMN token_version"))
+            await connection.execute(text("UPDATE twiggy_schema_migrations SET version = 1"))
+        await session.init_db()
+        await session.verify_database_schema()
+        async with engine.connect() as connection:
+            fields = (await connection.execute(text("PRAGMA table_info(users)"))).all()
+            version = next(field for field in fields if field[1] == "token_version")
+            assert version[3] == 1 and version[4].strip("'") == "0"
+    finally:
+        await engine.dispose()

@@ -8,7 +8,7 @@ import uuid
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +19,7 @@ from app.auth.security import (
     user_to_profile,
     verify_password,
 )
-from app.auth.rate_limit import ip_limit
+from app.auth.rate_limit import _check, ip_limit
 from app.config import get_settings
 from app.db.models import User
 from app.db.session import get_db
@@ -92,20 +92,27 @@ async def signup(payload: SignupRequest, db: AsyncSession = Depends(get_db)) -> 
         ) from exc
     await db.refresh(user)
 
-    token = create_access_token(user.id, user.email)
+    token = create_access_token(user.id, user.email, token_version=user.token_version)
     return AuthResponse(token=token, user=user_to_profile(user))
 
 
 @router.post("/auth/login", response_model=AuthResponse, dependencies=[Depends(ip_limit("login", 12))])
 async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
     email = payload.email.strip().lower()
+    _check("login-account", email, 12)
     result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
     if user is None or not await asyncio.to_thread(verify_password, payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
-    token = create_access_token(user.id, user.email)
+    token = create_access_token(user.id, user.email, token_version=user.token_version)
     return AuthResponse(token=token, user=user_to_profile(user))
+
+
+@router.post("/auth/logout", status_code=204)
+async def logout(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> None:
+    await db.execute(update(User).where(User.id == user.id).values(token_version=User.token_version + 1))
+    await db.commit()
 
 
 @router.get("/auth/me", response_model=UserProfile)

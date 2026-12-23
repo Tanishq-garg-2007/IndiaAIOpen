@@ -157,26 +157,22 @@ async def consume_and_verify_confirmation(
     bound_hash = _bind_user_cart_hash(user_id, cart_hash)
     threshold = float(get_settings().high_value_threshold_inr)
     requires_high_value = bool(token.high_value_required) or round(float(token.total), 2) > threshold
-    if reconfirmation_id is not None:
-        matched_challenge = bool(
-            token.reconfirmation_id
-            and hmac.compare_digest(token.reconfirmation_id.encode(), reconfirmation_id.encode())
-        )
-    else:
-        matched_challenge = True
+    matched_challenge = bool(
+        token.reconfirmation_requested and token.reconfirmation_id and reconfirmation_id
+        and hmac.compare_digest(token.reconfirmation_id.encode(), reconfirmation_id.encode())
+    )
     if requires_high_value and not (high_value_confirmed and matched_challenge):
-        challenge = (token.reconfirmation_id or str(uuid.uuid4())) if not high_value_confirmed else None
+        challenge = None
+        if reconfirmation_id is None or not high_value_confirmed:
+            challenge = token.reconfirmation_id or str(uuid.uuid4())
         next_step = (
-            "Show this total, obtain explicit user confirmation, then call place_order again with high_value_confirmed=True."
+            "Show this total and request approval again. Submit the matching reconfirmation_id with high_value_confirmed=True."
             if challenge
-            else "The provided reconfirmation ID does not match the active challenge. Request a new challenge with high_value_confirmed=False."
+            else "The reconfirmation ID does not match. Request the active challenge before trying again."
         )
         return GuardrailError(
             code="HIGH_VALUE_RECONFIRM_REQUIRED",
-            message=(
-                f"Order total ₹{float(token.total):.2f} exceeds ₹{threshold:.2f}. "
-                f"{next_step}"
-            ),
+            message=f"Order total ₹{float(token.total):.2f} exceeds ₹{threshold:.2f}. {next_step}",
             details={
                 "confirmation_id": confirmation_id,
                 "total": round(float(token.total), 2),

@@ -5,7 +5,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.commerce.checkout_policy import _cart_budget
+from app.commerce.checkout_policy import _lowest_limit
 from app.commerce.helpers import (
     _calc_bill, _dish_matches_filters, _dish_to_compact_match, _dish_to_item,
     _is_dish_safe_for_user, _restaurant_to_summary, compute_eta_min, haversine_km,
@@ -43,6 +43,7 @@ async def search_restaurants(
 
     min_spice = getattr(params, "min_spice", None)
     max_eta_min = getattr(params, "max_eta_min", None)
+    bill_cap = _lowest_limit(params.max_total, user.cart_max_total)
     dish_q = (params.dish_query or "").strip()
     has_dish_filter = any(
         [
@@ -50,7 +51,7 @@ async def search_restaurants(
             dish_q,
             params.diet is not None,
             params.max_price is not None,
-            params.max_total is not None,
+            bill_cap is not None,
             params.quantity != 1,
             params.max_spice is not None,
             min_spice is not None,
@@ -137,20 +138,22 @@ async def search_restaurants(
             if matches:
                 summary.prep_time_min = min(dish.prep_time_min for dish in matches)
                 summary.eta_min = compute_eta_min(summary.prep_time_min, summary.distance_km)
-    explicit_bill_filter = params.max_total is not None or params.quantity != 1
+    explicit_bill_filter = bill_cap is not None
     if (params.include_matching_dishes or explicit_bill_filter) and summaries:
-        budget = _cart_budget(user, params.max_total)
         available_summaries = []
         for summary in summaries:
             safe_dishes = [
                 d
                 for d in matched_by_rest.get(summary.id, [])
                 if d.in_stock and _is_dish_safe_for_user(user, d)
-                and _calc_bill(round(float(d.price), 2) * params.quantity)[-1] <= budget
+                and (bill_cap is None or _calc_bill(round(float(d.price), 2) * params.quantity)[-1] <= bill_cap)
             ]
             if explicit_bill_filter and not safe_dishes:
                 continue
-            safe_dishes.sort(key=lambda d: (-float(d.rating), float(d.price)))
+            safe_dishes.sort(key=lambda d: (
+                _calc_bill(round(float(d.price), 2) * params.quantity)[-1] > user.budget,
+                -float(d.rating), float(d.price),
+            ))
             if params.include_matching_dishes:
                 summary.matching_dishes = [
                     _dish_to_compact_match(d, distance_km=summary.distance_km, quantity=params.quantity)
@@ -187,7 +190,8 @@ async def search_restaurants(
     if params.max_price is not None:
         applied_filters["max_price"] = params.max_price
     if params.include_matching_dishes or explicit_bill_filter:
-        applied_filters["max_total"] = _cart_budget(user, params.max_total)
+        if bill_cap is not None:
+            applied_filters["max_total"] = bill_cap
         applied_filters["quantity"] = params.quantity
     if params.min_rating is not None:
         applied_filters["min_rating"] = params.min_rating
@@ -262,7 +266,7 @@ async def get_menu(
 
     return GetMenuOutput(
         restaurant=summary,
-        dishes=[_dish_to_item(d, restaurant.name, summary.distance_km) for d in selected],
+        dishes=[_dish_to_item(d, summary.name, summary.distance_km) for d in selected],
         total_dishes=len(filtered),
         blocked_note=" ".join(notes) if notes else None,
     )

@@ -9,17 +9,45 @@ import math
 import re
 import time
 import uuid
+from difflib import get_close_matches
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.conversation import read_checkout_offer, reserve_chat_turn, save_checkout_offer
-from app.agent.llm_router import LLMRouter, ProviderUnavailable, _strip_thoughts, log_telemetry
+from app.agent.conversation import reserve_chat_turn, save_checkout_offer
+from app.agent.request import (
+    NO_MATCH_PREFIX,
+    _ADDRESS_RE,
+    _ALLERGEN_REQUEST_RE,
+    _ALLERGY_ACKNOWLEDGEMENT,
+    _ALLERGY_CORRECTION,
+    _ALLERGY_SIGNAL,
+    _CANCEL_REQUEST_RE,
+    _CART_ORDER_WORDS_RE,
+    _CONJOINED_PRICE_RE,
+    _ETA_CAP_RE,
+    _EXACT_QUANTITY,
+    _FILLER_TOKENS,
+    _FOOD_ACTION,
+    _HINGLISH_QUANTITIES,
+    _HINGLISH_RE,
+    _NO_ALLERGY_REPORT,
+    _ORPHAN_EDIT_RE,
+    _PRICE_CAP_RE,
+    _QUANTITIES,
+    _USUAL_REQUEST,
+    _request_constraints,
+    _single_dish_request,
+    is_ambiguous_request,
+    is_explicit_confirmation,
+    is_order_refusal,
+    SingleDishRequest,
+)
+from app.agent.llm_router import LLMRouter, ProviderUnavailable, _strip_thoughts, estimate_gemini_paid_cost, log_telemetry
 from app.agent.mcp_client import TwiggyMCPClient, tools_to_openai_schema
 from app.auth.security import create_access_token
 from app.context.recommender import get_context_summary
@@ -49,134 +77,7 @@ HISTORY_MESSAGES = 8
 _PREVIEW_REQUEST_RE = re.compile(r"preview (?:my |the )?(?:cart|order)[.!]?", re.I)
 MAX_RESTAURANTS_CONTEXT = 5
 MAX_MENU_DISHES_CONTEXT = 8
-NO_MATCH_PREFIX = "I couldn't find an available match"
 
-_CONFIRM_RE = re.compile(
-    r"\b("
-    r"yes|yep|yeah|confirm|confirmed|place it|place order|place the order|"
-    r"go ahead|proceed|book it|pack it|order it|confirm the order|order kar\s?do|kar\s?do|haan|haa|"
-    r"theek hai|thik hai|ok order|okay order|ok place|yes confirm|sure order|sure"
-    r")\b",
-    re.IGNORECASE,
-)
-_CART_MUTATION_RE = re.compile(
-    r"\b(add|swap|also|extra|more|instead|make\s+it|change|remove)\b",
-    re.IGNORECASE,
-)
-_NEGATION_RE = re.compile(
-    r"\b(no|nope|nah|nahi|nahin|mat|don'?t|do not|cancel|stop|wait|hold on|never mind|change|remove)\b|नहीं|मत",
-    re.IGNORECASE,
-)
-_HINGLISH_RE = re.compile(
-    r"\b(kuch|khana|bhook|bhookh|khila|mangwa|manga|karo|bhai|yaar|chahiye|pasand)\b",
-    re.IGNORECASE,
-)
-_CART_ORDER_WORDS_RE = re.compile(
-    r"\b("
-    r"cart|confirm|confirmed|preview|checkout|edit|swap|change|remove|clear|"
-    r"cancel|track|repeat|reorder|make\s+it|qty|quantity|replace|increase|decrease|"
-    r"yes|yep|yeah|haan|haa|proceed|go\s+ahead|place|approve|reconfirm|high[\s-]?value"
-    r")\b",
-    re.IGNORECASE,
-)
-_ORDER_STATUS_COMMAND_RE = re.compile(
-    r"\b(?:show|track|check|cancel|where(?:'s|\s+is))\s+(?:my\s+)?orders?\b|\bmy\s+orders?\b|\border\s+status\b",
-    re.IGNORECASE,
-)
-_CANCEL_REQUEST_RE = re.compile(r"\bcancel\b", re.IGNORECASE)
-_ORPHAN_EDIT_RE = re.compile(
-    r"^\s*(?:make\s+it\s+(?:two|2|double|three|3)|double\s+it|swap\s+it|change\s+it|repeat\s+it|remove\s+it)\s*[.!?]*\s*$",
-    re.IGNORECASE,
-)
-_ADDRESS_RE = re.compile(
-    r"\b(?:deliver\s+(?:it\s+)?to|delivery\s+address\s*[:=]|change\s+(?:my\s+)?address\s+to)\s*(.+)$",
-    re.IGNORECASE,
-)
-_PRICE_CAP_RE = re.compile(
-    r"\b(under|below|less than|up to|within|at most|no more than|max(?:imum)?(?: total)?|budget(?: of| is|:)?)[ \t]*"
-    r"(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d{1,2})?)\b(?!\s*(?:minutes?|mins?|hours?|hrs?)\b)",
-    re.IGNORECASE,
-)
-_ETA_CAP_RE = re.compile(
-    r"\b(?:within|under|in|by|at most)\s+(\d{1,3})\s*(?:minutes?|mins?)\b", re.IGNORECASE,
-)
-_CONJOINED_PRICE_RE = re.compile(
-    r"\b(under|below|less than|up to|within|at most|no more than)\s+\d{1,3}\s*(?:minutes?|mins?)\s+(?:and|,)\s*"
-    r"(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d{1,2})?)\b(?!\s*(?:minutes?|mins?|hours?|hrs?)\b)",
-    re.IGNORECASE,
-)
-_ALLERGEN_NAMES = "|".join(re.escape(name) for name in sorted(
-    {name for key, names in ALLERGEN_SYNONYMS.items() for name in (key, *names)}, key=len, reverse=True,
-))
-_ALLERGEN_REQUEST_RE = re.compile(
-    rf"(?<!not )\b(?:no(?!\s+more\s+than)|without|allergic to|allergy to|can['’]?t eat|cannot eat|intolerant to)\s+([^,.!?]+)"
-    rf"|(?<!\w)({_ALLERGEN_NAMES})(?:[-\s]+(?:free|allergy|intolerant|se allergy|ki allergy|nahi|mat dena))"
-    rf"|(?<!\w)({_ALLERGEN_NAMES})\s*(?:से एलर्जी|नहीं चाहिए)",
-    re.IGNORECASE,
-)
-_ALLERGY_SIGNAL = re.compile(r"allerg|intoleran|can['’]?t eat|cannot eat|एलर्जी", re.I)
-_ALLERGY_CORRECTION = re.compile(r"\b(?:i am|i'm) (?:not|no longer) allergic to\s+([^.!?,]+)", re.I)
-_NO_ALLERGY_REPORT = re.compile(r"\b(?:no|without) (?:known )?allergies\b", re.I)
-_ORDER_PREFIX_RE = re.compile(r"^(?:please\s+)?(?:order(?: me)?|get me|add|i want|i'd like)\s+", re.I)
-_NAMED_RESTAURANT_RE = re.compile(r"^from\s+([^,!?]+)(?:,\s*(?:whatever|anything).*)?$", re.I)
-_QUANTITIES = dict(zip(("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"), range(1, 11)))
-_QUANTITY_TERM = r"\d{1,2}|" + "|".join(_QUANTITIES)
-_HINGLISH_QUANTITIES = {"ek": 1, "do": 2, "teen": 3, "chaar": 4, "paanch": 5}
-_EXACT_QUANTITY = re.compile(
-    rf"^(?:please\s+)?(?:make\s+it\s+({_QUANTITY_TERM})|({_QUANTITY_TERM}|ek|do|teen|chaar|paanch)\s+kar\s*do)[.!]?$",
-    re.I,
-)
-_USUAL_REQUEST = re.compile(r"\b(?:my usual|my regular|repeat my last order)\b", re.I)
-_FOOD_ACTION = re.compile(r"\b(?:order|add|get me|show|find|have|suggest|recommend|want)\b", re.I)
-_ALLERGY_ACKNOWLEDGEMENT = re.compile(r"\b(?:i(?:'m| am| have)|remember(?: this| that| it)?|please)\b", re.I)
-_QUANTITY_PREFIX_RE = re.compile(rf"^({_QUANTITY_TERM})\s+(?:plates? of\s+|portions? of\s+)?", re.I)
-_QUANTITY_SUFFIX_RE = re.compile(rf"\s+for\s+({_QUANTITY_TERM})\b", re.I)
-_MEAL_TERMS = {"breakfast", "brunch", "lunch", "dinner", "meal"}
-_FILLER_TOKENS = frozenset({
-    # English pronouns, auxiliaries, prepositions, greetings
-    "i", "im", "m", "me", "my", "we", "you", "your", "us", "am", "is", "are", "was",
-    "a", "an", "the", "and", "or", "for", "of", "to", "in", "on", "at", "with", "from",
-    "hi", "hello", "hey", "yo", "please", "pls", "plz", "can", "could", "would", "should",
-    "will", "what", "when", "just", "very", "really", "too", "so", "bit", "little",
-    # Generic ordering / meal / filler words
-    "hungry", "starving", "feeling", "get", "give", "grab", "want", "need", "like",
-    "order", "ordering", "eat", "eating", "have", "having", "suggest", "suggestion",
-    "recommend", "recommendation", "show", "find", "pick", "choose", "decide", "surprise",
-    "food", "foods", "meal", "meals", "dish", "dishes", "item", "items", "option", "options",
-    "something", "anything", "nothing", "everything", "some", "any", "stuff", "thing", "things",
-    "dinner", "lunch", "breakfast", "brunch", "snack", "snacks", "tonight", "today", "now",
-    # Vague descriptors without dish/cuisine/diet/price
-    "spicy", "mild", "light", "quick", "fast", "good", "nice", "tasty", "yummy", "delicious",
-    "hot", "cold", "warm", "heavy", "filling", "fresh", "best", "popular", "random", "comfort",
-    "different", "great", "amazing",
-    # Hinglish filler
-    "kuch", "khuch", "khana", "khila", "khilao", "bhook", "bhookh", "lagi", "lag", "hai",
-    "do", "de", "kar", "karo", "karde", "kardo", "bhai", "yaar", "acha", "accha", "badiya",
-    "mast", "koi", "bhi", "mangwa", "manga", "chahiye", "dekh", "bata", "batao", "mujhe",
-    "mujhko", "aaj", "ya", "aur", "sa", "si", "se",
-})
-
-
-def is_ambiguous_request(message: str, has_history: bool = False) -> bool:
-    """Return True if a fresh turn contains only generic/filler tokens or an orphan cart edit."""
-    text = (message or "").strip()
-    if not text:
-        return True
-    if _ORDER_STATUS_COMMAND_RE.search(text):
-        return False
-    if _ORPHAN_EDIT_RE.search(text) or _EXACT_QUANTITY.fullmatch(text):
-        return not has_history
-    if re.search(r"\b(?:jain|vegetarian|vegan|nonveg)\b", text, re.I) and _MEAL_TERMS.intersection(text.lower().split()):
-        return False
-    if _ALLERGEN_REQUEST_RE.search(text) and _MEAL_TERMS.intersection(text.lower().split()):
-        return False
-    if re.search(r"\bspicy\b", text, re.I) and _PRICE_CAP_RE.search(text) and _ETA_CAP_RE.search(text):
-        return False
-    stripped = _ETA_CAP_RE.sub("", _PRICE_CAP_RE.sub("", text))
-    tokens = re.findall(r"[a-z]+", stripped.lower())
-    if not tokens:
-        return True
-    return all(tok in _FILLER_TOKENS for tok in tokens)
 
 
 def _unwrap_exception_message(exc: BaseException) -> str:
@@ -250,74 +151,6 @@ GUARDRAIL_ERROR_CODES = {
 }
 
 
-def is_explicit_confirmation(message: str) -> bool:
-    """Accept stand-alone affirmative replies and the explicit checkout button label."""
-    text = (message or "").strip().rstrip(".!").lower()
-    if not text or _NEGATION_RE.search(text) or _CART_MUTATION_RE.search(text):
-        return False
-    if text in (
-        "confirm my order", "confirm and place my order", "yes, i explicitly approve the high value order",
-        "हाँ", "हां", "जी हाँ", "ऑर्डर कर दो",
-    ):
-        return True
-    text = re.sub(r"\s+please$", "", text)
-    if match := re.fullmatch(r"(?:yes|yep|yeah|haan|haa|sure)[,\s]+(.+)", text):
-        return bool(_CONFIRM_RE.fullmatch(match[1]))
-    parts = [part.strip() for part in text.split(",")]
-    return all(_CONFIRM_RE.fullmatch(part) for part in parts)
-
-
-def _request_constraints(message: str, history: list[dict[str, Any]]) -> dict[str, Any]:
-    """Carry forward explicit limits when editing a cart or refining an unsuccessful search."""
-    relevant = [message]
-    refining = bool(history and history[-1]["role"] == "assistant"
-                    and history[-1]["content"].startswith(NO_MATCH_PREFIX))
-    if refining or _CART_MUTATION_RE.search(message) or _ORPHAN_EDIT_RE.search(message):
-        for turn in reversed(history):
-            if turn["role"] != "user":
-                if refining and not turn["content"].startswith(NO_MATCH_PREFIX):
-                    break
-                continue
-            previous = turn["content"]
-            if is_explicit_confirmation(previous):
-                break
-            relevant.insert(0, previous)
-            if not refining and not _CART_MUTATION_RE.search(previous):
-                break
-    limits: dict[str, Any] = {}
-    allergens: set[str] = set()
-    for text in relevant:
-        for match in _PRICE_CAP_RE.finditer(text):
-            cap = float(match[2].replace(",", ""))
-            if match[1].lower() in ("under", "below", "less than"):
-                cap = round(cap - 0.01, 2)
-            if cap > 0:
-                limits["max_total"] = cap
-                break
-        if conjoined := _CONJOINED_PRICE_RE.search(text):
-            cap = float(conjoined[2].replace(",", ""))
-            if conjoined[1].lower() in ("under", "below", "less than"):
-                cap = round(cap - 0.01, 2)
-            if cap > 0:
-                limits["max_total"] = cap
-        eta = _ETA_CAP_RE.search(text)
-        if eta and int(eta[1]) > 0:
-            limits["max_eta_min"] = int(eta[1])
-        if re.search(r"\bjain\b", text, re.I):
-            limits["diet"] = "jain"
-        elif re.search(r"(?<!non[- ])\b(?:vegetarian|veg)\b", text, re.I):
-            limits["diet"] = "veg"
-        if text == message:
-            for match in _ALLERGEN_REQUEST_RE.finditer(text):
-                phrase = next(value for value in match.groups() if value is not None).strip()
-                phrase = re.split(r"\b(?:and|then)\s+(?:i|please|order|add|get)\b", phrase, maxsplit=1, flags=re.I)[0]
-                terms = re.split(r"\s+(?:and|or)\s+|[/&]", phrase, flags=re.I)
-                allergens.update(normalize_allergens(terms))
-    if allergens:
-        limits["exclude_allergens"] = sorted(allergens)
-    return limits
-
-
 def _apply_discovery_limits(
     args: dict[str, Any], limits: dict[str, Any], *, search: bool, quantity: int = 1,
 ) -> dict[str, Any]:
@@ -342,66 +175,6 @@ def _apply_discovery_limits(
         names = {name for name in excluded if isinstance(name, str)} if isinstance(excluded, list) else set()
         args["exclude_allergens"] = sorted(names | set(limits["exclude_allergens"]))
     return args
-
-
-@dataclass
-class SingleDishRequest:
-    search: dict[str, Any]
-    quantity: int
-    meal: bool = False
-
-    @property
-    def named_dish(self) -> str:
-        return self.search.get("dish_query", "")
-
-
-def _single_dish_request(message: str, limits: dict[str, Any]) -> SingleDishRequest | None:
-    """Recognize a single catalog choice without guessing at multi-item or browse requests."""
-    raw = message.lower().strip(" .!")
-    if _USUAL_REQUEST.search(raw) or "remember" in raw or raw.endswith("?"):
-        return None
-    query = _ORDER_PREFIX_RE.sub("", raw, count=1)
-    if query != raw and (match := _NAMED_RESTAURANT_RE.fullmatch(query)):
-        return SingleDishRequest({"restaurant_query": match[1].strip()}, 1)
-    if _ORDER_STATUS_COMMAND_RE.search(raw) or re.search(
-        r"\b(?:show|list|suggest|recommend|find|compare|options|swap|remove|instead|change|cancel|preview|track)\b",
-        raw,
-    ):
-        return None
-    query = _CONJOINED_PRICE_RE.sub("", query)
-    query = _PRICE_CAP_RE.sub("", query)
-    query = _ETA_CAP_RE.sub("", query)
-    query = _ALLERGEN_REQUEST_RE.sub("", query)
-    query = re.sub(r"\b(?:that arrives|i am|i'm|non[- ]?veg(?:etarian)?|eggetarian|vegetarian|jain)\b", "", query).strip(" ,")
-    query = re.sub(r"\s+for\s+(?:the|my|our)\s+(?:office|team|family|group)$", "", query)
-    quantity = 1
-    quantity_match = _QUANTITY_PREFIX_RE.search(query) or _QUANTITY_SUFFIX_RE.search(query)
-    if quantity_match:
-        amount = quantity_match[1]
-        quantity = int(amount) if amount.isdecimal() else _QUANTITIES[amount]
-        query = (query[:quantity_match.start()] + query[quantity_match.end():]).strip()
-    if not 1 <= quantity <= 20 or re.search(r"[,?]|\b(?:and|or|but|also|with|except)\b", query):
-        return None
-    if query == raw and not limits and not quantity_match and not query.endswith(" please"):
-        return None
-    if _CART_ORDER_WORDS_RE.search(query):
-        return None
-    words = re.findall(r"[a-z][a-z'-]*", query)
-    dish_words = [word for word in words if word not in _FILLER_TOKENS]
-    if not dish_words and not limits:
-        return None
-    if len(dish_words) > 4 or re.search(r"\d", query):
-        return None
-    search: dict[str, Any] = {}
-    if dish_words:
-        description = " ".join("biryani" if word == "biryanis" else word for word in dish_words)
-        if description in {"chinese", "south indian", "north indian", "street food", "continental", "italian"}:
-            search["cuisine"] = description
-        else:
-            search["dish_query"] = description
-    if "spicy" in words:
-        search["min_spice"] = 4
-    return SingleDishRequest(search, quantity, meal=bool(_MEAL_TERMS.intersection(words)))
 
 
 def _choose_dish(payload: dict[str, Any], request: SingleDishRequest) -> dict[str, Any] | None:
@@ -809,7 +582,7 @@ def _build_system_prompt(
         "5. A successful cart update is previewed by the application. Use `preview_order` when asked to preview an existing cart. Only the application can submit an order after explicit user consent.\n"
         "6. If `preview_order` flags `high_value_reconfirm_required`, explicitly tell the user the total exceeds ₹2,000 and ask for explicit high-value reconfirmation.\n"
         "7. Pricing & ETA: use `estimated_total` (includes ₹40 delivery and 5% GST) and `eta_min`. "
-        "The saved budget is a hard checkout limit. An explicit lower cap applies to this cart. "
+        "Explicit bill limits are hard caps. Show any saved-budget overage and ask the user to approve the displayed total. "
         "For dietary exclusions use the dedicated filters. Keep dish_query to actual dish or category names. "
         "When there is no exact match, ask which preference the user can change. "
         "Require the user to choose a substitute or give a revised limit before adding anything.\n"
@@ -871,8 +644,8 @@ class GenieAgent:
                 short_answer in terms for terms in ALLERGEN_SYNONYMS.values()
             )
         ) else set()
-        turn_number, safety = await reserve_chat_turn(
-            db, user.id, conv_id, current_constraints, corrections, allergy_answer,
+        turn_number, safety, offer, safety_conflict = await reserve_chat_turn(
+            db, user, conv_id, current_constraints, corrections, allergy_answer,
         )
         conversation = {
             "conversation_id": conv_id,
@@ -880,7 +653,7 @@ class GenieAgent:
             "turn_limit": 0,
         }
         unsupported = unknown_allergens(safety.get("exclude_allergens"))
-        if unsupported or safety.pop("needs_allergen", False):
+        if safety.pop("needs_allergen", False):
             reply = "Which ingredient are you allergic to? I need to verify it before adding anything."
             yield {"event": "token", "data": {"text": reply}}
             yield {"event": "done", "data": {
@@ -892,8 +665,20 @@ class GenieAgent:
         has_food_request = bool(_FOOD_ACTION.search(remaining)) or any(
             word not in _FILLER_TOKENS for word in re.findall(r"[a-z]+", remaining.lower())
         )
-        if (allergy_signal or corrections) and not has_food_request:
+        allergen_notice = ""
+        if unsupported:
+            labels = ", ".join(sorted(unsupported))
+            allergen_notice = (
+                f"I can exclude dishes whose catalog lists {labels}. "
+                "Please verify ingredients and cross-contact with the restaurant before ordering."
+            )
+        if safety_conflict or ((allergy_signal or corrections or current_constraints.get("exclude_allergens"))
+                               and not has_food_request):
             reply = "I’ll use your updated allergy restrictions when checking dishes in this chat."
+            if safety_conflict:
+                reply = safety_conflict.message + " Remove the conflicting item to continue."
+            if allergen_notice:
+                reply += " " + allergen_notice
             yield {"event": "token", "data": {"text": reply}}
             yield {"event": "done", "data": {
                 **conversation, "reply": reply, "tool_trace": [], "preview": None, "order": None,
@@ -901,7 +686,15 @@ class GenieAgent:
             }}
             return
 
-        bearer = token or create_access_token(user.id)
+        if is_order_refusal(message):
+            reply = "Okay, I’ll leave the cart for you to review."
+            yield {"event": "token", "data": {"text": reply}}
+            yield {"event": "done", "data": {
+                **conversation, "reply": reply, "tool_trace": [], "preview": None, "order": None,
+            }}
+            return
+
+        bearer = token or create_access_token(user.id, token_version=user.token_version)
         mcp_client = TwiggyMCPClient(bearer_token=bearer)
 
         telemetry = TurnTelemetry()
@@ -912,6 +705,7 @@ class GenieAgent:
         final_reply_parts: list[str] = []
 
         explicit_confirm = is_explicit_confirmation(message)
+        handle_confirmation = explicit_confirm and (bool(offer) or confirmation_id is not None)
         history_cleaned = _format_history(history)
         refining = bool(history_cleaned and history_cleaned[-1]["role"] == "assistant"
                         and history_cleaned[-1]["content"].startswith(NO_MATCH_PREFIX))
@@ -933,6 +727,7 @@ class GenieAgent:
         turn_error: str | None = None
         error_kind: str | None = None
         provider_attempts: list[dict[str, Any]] = []
+        llm_usage: list[dict[str, Any]] = []
         llm_calls = 0
         recoverable_provider_error = False
         asked_clarification = False
@@ -1032,7 +827,15 @@ class GenieAgent:
         # Deterministic Ask-vs-Act pre-flight: 0 wasted LLM/MCP calls when fresh turn has zero constraints.
         # For orphan cart edits ("make it two") with no history, still allow editing if the live cart has items.
         exact_edit = _EXACT_QUANTITY.fullmatch(message.strip())
-        if not exact_edit and not explicit_confirm and not confirmation_id and is_ambiguous_request(message, has_history=bool(history_cleaned)):
+        remove_match = re.fullmatch(r"(?:please )?remove (?:the )?(.+?)(?: from (?:my |the )?cart)?[.!]?",
+                                    message.strip(), re.I)
+        clear_requested = bool(re.fullmatch(r"(?:please )?(?:clear|empty) (?:my |the )?cart[.!]?",
+                                            message.strip(), re.I))
+        order_action = re.fullmatch(
+            r"(?:please )?(track|cancel) (?:it|(?:(?:my |the )?order)(?:\s+(\S+?))?)[.!]?",
+            message.strip(), re.I,
+        )
+        if not (exact_edit or remove_match or clear_requested or order_action or explicit_confirm or confirmation_id) and is_ambiguous_request(message, has_history=bool(history_cleaned)):
             cart_has_items = False
             if _ORPHAN_EDIT_RE.search(message or ""):
                 try:
@@ -1069,13 +872,13 @@ class GenieAgent:
         cart_changed = False
         manual_preview = bool(_PREVIEW_REQUEST_RE.fullmatch(message.strip()))
         usual_request = bool(_USUAL_REQUEST.search(message))
-        model_needed = not (explicit_confirm or manual_preview or exact_edit or usual_request)
+        model_needed = not (handle_confirmation or manual_preview or exact_edit or usual_request
+                            or remove_match or clear_requested or order_action)
         candidate: dict[str, Any] | None = None
         candidate_ids: set[str] = set()
         try:
             async with _open_mcp_session(mcp_client):
-                if explicit_confirm:
-                    offer = await read_checkout_offer(db, user.id, conv_id, turn_number)
+                if handle_confirmation:
                     active_confirmation_id = offer.get("confirmation_id")
                     if offer.get("add_args") and not confirmation_id:
                         valid_cart = True
@@ -1129,6 +932,62 @@ class GenieAgent:
                             reply = (result.get("error") or {}).get("message") or "The order could not be placed."
                     final_reply_parts.append(reply)
                     yield {"event": "token", "data": {"text": reply}}
+
+                if remove_match or clear_requested:
+                    yield {"event": "tool_start", "data": {"tool": "view_cart", "arguments": {}}}
+                    live_cart_state, entry = await call_tool("view_cart", {})
+                    yield {"event": "tool_result", "data": entry}
+                    items = (live_cart_state.get("cart") or {}).get("items", [])
+                    selected = items
+                    if remove_match and not clear_requested:
+                        name = remove_match[1].casefold().strip()
+                        selected = [item for item in items if name in item["dish_name"].casefold()]
+                        if len(selected) > 1:
+                            selected = [item for item in selected if item["dish_name"].casefold() == name]
+                        if len(selected) != 1:
+                            selected = []
+                            final_reply_parts.append("Which cart item should I remove? Please use its full name.")
+                    for line in selected:
+                        args = {"dish_id": line["dish_id"], "quantity": 0, "set_exact_quantity": True}
+                        yield {"event": "tool_start", "data": {"tool": "add_to_cart", "arguments": args}}
+                        result, entry = await call_tool("add_to_cart", args)
+                        yield {"event": "tool_result", "data": entry}
+                        if result.get("ok"):
+                            cart_changed = True
+                            live_cart_state = result
+                        else:
+                            final_reply_parts.append(entry["preview"])
+                    if not (live_cart_state.get("cart") or {}).get("items"):
+                        final_reply_parts.append("Your cart is empty.")
+
+                if order_action:
+                    action, order_id = order_action.groups()
+                    if not order_id:
+                        active = list((await db.scalars(select(Order.id).where(
+                            Order.user_id == user.id,
+                            Order.status.not_in([OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value]),
+                        ).order_by(Order.created_at.desc()).limit(5))).all())
+                        if len(active) > 1:
+                            final_reply_parts.append("Which order? Choose an ID: " + ", ".join(active))
+                        elif active:
+                            order_id = active[0]
+                        elif action.lower() == "track":
+                            order_id = await db.scalar(select(Order.id).where(
+                                Order.user_id == user.id,
+                            ).order_by(Order.created_at.desc()).limit(1))
+                    if order_id:
+                        tool = f"{action.lower()}_order"
+                        args = {"order_id": order_id}
+                        yield {"event": "tool_start", "data": {"tool": tool, "arguments": args}}
+                        result, entry = await call_tool(tool, args)
+                        yield {"event": "tool_result", "data": entry}
+                        if result.get("ok") and result.get("order"):
+                            record = result["order"]
+                            final_reply_parts.append(f"Order {record['id']} is {record['status'].lower().replace('_', ' ')}.")
+                        else:
+                            final_reply_parts.append((result.get("error") or {}).get("message") or entry["preview"])
+                    elif not final_reply_parts:
+                        final_reply_parts.append("I couldn’t find an order for that request.")
 
                 if exact_edit:
                     yield {"event": "tool_start", "data": {"tool": "view_cart", "arguments": {}}}
@@ -1192,8 +1051,25 @@ class GenieAgent:
                                 raise RuntimeError("Catalog search did not return restaurant results.")
                             candidate = _choose_dish(matches, single_request)
                             if candidate is None:
-                                async for event in offer_alternatives(args):
-                                    yield event
+                                if name := args.get("restaurant_query"):
+                                    names = list((await db.scalars(select(Restaurant.name).where(
+                                        Restaurant.city == user.city,
+                                    ))).all())
+                                    exact = any(value.casefold() == name.casefold() for value in names)
+                                    if not exact:
+                                        by_name = {value.casefold(): value for value in names}
+                                        similar = get_close_matches(name.casefold(), by_name, n=3, cutoff=0.35)
+                                        notice = f"I couldn’t find a restaurant called {name} in {user.city}."
+                                        if similar:
+                                            notice += " Similar names include " + ", ".join(
+                                                sanitize_text(by_name[value])[0] for value in similar) + "."
+                                        final_reply_parts.append(notice)
+                                    else:
+                                        async for event in offer_alternatives(args):
+                                            yield event
+                                else:
+                                    async for event in offer_alternatives(args):
+                                        yield event
                                 model_needed = False
                             else:
                                 compact_matches = _truncate_tool_result("search_restaurants", matches)
@@ -1282,6 +1158,9 @@ class GenieAgent:
                         result_llm = await llm_task
                     except ProviderUnavailable as exc:
                         provider_attempts.extend(exc.attempts)
+                        if explicit_confirm and not handle_confirmation:
+                            final_reply_parts.append("There’s no active offer. Tell me what you’d like to search for or preview.")
+                            break
                         if not (candidate or cart_changed):
                             raise
                         recoverable_provider_error = True
@@ -1299,6 +1178,13 @@ class GenieAgent:
                     provider_attempts.extend(result_llm.attempts)
                     telemetry.model_id = result_llm.model_id
                     telemetry.fallback_used = telemetry.fallback_used or result_llm.fallback_used
+                    llm_usage.append({
+                        "provider": result_llm.provider,
+                        "model_id": result_llm.model_id,
+                        "paid_gemini_estimate_usd": estimate_gemini_paid_cost(
+                            result_llm.model_id, result_llm.prompt_tokens, result_llm.completion_tokens,
+                        ),
+                    })
                     telemetry.prompt_tokens += result_llm.prompt_tokens
                     telemetry.completion_tokens += result_llm.completion_tokens
                     telemetry.estimated_cost_usd = round(
@@ -1475,7 +1361,8 @@ class GenieAgent:
                     if cart_changed:
                         live_cart_state = result
 
-                if manual_preview or (cart_changed and latest_preview is None):
+                if manual_preview or (cart_changed and latest_preview is None
+                                      and (live_cart_state or {}).get("cart", {}).get("items")):
                     args = dict(request_constraints)
                     if address_match := _ADDRESS_RE.search(message):
                         args["address"] = address_match[1].strip()
@@ -1496,9 +1383,9 @@ class GenieAgent:
                         if recoverable_provider_error and not candidate:
                             notice = "I could only prepare the items shown in the preview. " + notice
                         if cart.get("budget_warning"):
-                            notice += f" {cart['budget_warning']}"
+                            notice += f" {cart['budget_warning']} Reply yes only if you approve going over your saved budget."
                         if exclusions := request_constraints.get("exclude_allergens"):
-                            notice += f" This option matches your exclusions for {', '.join(exclusions)}."
+                            notice += f" I applied your catalog exclusions for {', '.join(exclusions)}."
                     else:
                         notice = (result.get("error") or {}).get("message") or "Please request a fresh cart preview."
                     final_reply_parts.append(notice)
@@ -1552,6 +1439,9 @@ class GenieAgent:
             else:
                 final_reply = "Done — let me know what you'd like to do next!"
             yield {"event": "token", "data": {"text": final_reply}}
+        if allergen_notice:
+            final_reply += f"\n\n{allergen_notice}"
+            yield {"event": "token", "data": {"text": f"\n\n{allergen_notice}"}}
         if latest_preview and latest_preview.get("high_value_reconfirm_required"):
             cart = latest_preview.get("cart") or {}
             warning = (
@@ -1578,7 +1468,7 @@ class GenieAgent:
                 "order": latest_order,
                 **({"error": turn_error} if turn_error else {}),
                 **({"error_kind": error_kind} if error_kind else {}),
-                "routing": {"llm_calls": llm_calls, "attempts": provider_attempts, "catalog_recovery": recoverable_provider_error},
+                "routing": {"llm_calls": llm_calls, "attempts": provider_attempts, "catalog_recovery": recoverable_provider_error, "model_usage": llm_usage},
                 "clarification": asked_clarification,
                 "telemetry": telemetry.model_dump(),
             },

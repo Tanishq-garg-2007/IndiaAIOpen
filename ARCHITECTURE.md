@@ -33,7 +33,7 @@ flowchart LR
 | **Backend API** | https://twiggy-genie-judge.onrender.com | Render Free (`GET /`, `/health`, `/docs`) |
 | **Remote MCP Endpoint** | https://twiggy-genie-judge.onrender.com/mcp | Streamable HTTP + Bearer JWT (`WWW-Authenticate: Bearer` on `401`) |
 
-See [README.md](README.md#live-deployment) for verification status and live smoke test results.
+See [README.md](README.md#live-deployments--deployment-configs) for verification status and live smoke test results.
 
 ## Guardrail Boundaries: Code vs LLM
 
@@ -45,7 +45,7 @@ The commerce service enforces checkout and cart invariants for REST and MCP. Gen
 | **Diets** | `safety.check_diet_conflict` enforces `jain` (`is_veg && jain_friendly && !contains_egg`, plus root-veg text checks including `potato`/`aloo`, `carrot`/`gajar`, `radish`/`mooli`, `ginger`/`adrak`, `beetroot`/`chukandar`), `veg` (`is_veg && !contains_egg`), `eggetarian` (`is_veg || contains_egg`), `nonveg`, plus a conservative meat/seafood text fallback (`_find_hidden_meat_terms`) for `veg`/`eggetarian`. | Translates Hinglish/natural-language preferences into tool filters. |
 | **Closed restaurants & stock** | `service._validate_dish_for_user` hard-blocks `CLOSED_RESTAURANT` and out-of-stock dishes on `add_to_cart`, `preview_order`, and `place_order`. | Suggests open alternatives nearby. |
 | **Budget and ETA** | The saved profile `budget` emits a soft `budget_warning` (allowing default `budget: 500` users to build carts above ₹500 and reach the `> ₹2,000` high-value guardrail). An explicit per-request/cart `max_total` or `budget_override` cap is honored and hard-blocks when exceeded. The ETA limit applies to discovery, cart changes, and preview. | Finds candidates within the request's limits. |
-| **Orders above ₹2,000** | `place_order(confirmation_id, high_value_confirmed=false)` rejects with `HIGH_VALUE_RECONFIRM_REQUIRED` and mints a challenge `reconfirmation_id` while keeping the preview usable. Standard MCP callers passing `high_value_confirmed=true` directly can place the order; if `reconfirmation_id` is supplied, it is verified with `hmac.compare_digest`. | Explains the flagged total and asks for explicit approval. |
+| **Orders above ₹2,000** | The first checkout call returns HIGH_VALUE_RECONFIRM_REQUIRED and issues a challenge. A subsequent call must supply the same preview ID, matching challenge ID, and the high-value approval flag. | Explains the flagged total and obtains a second approval. |
 | **Prompt injection** | REST and catalog descriptions are sanitized, and `restaurant.name` is sanitized too. MCP catalog tools blank `description_untrusted` only when `injection_sanitized` is `true` (clean descriptions remain readable). Preview addresses come from the user's current message or saved profile. | Uses structured catalog fields to explain a choice. |
 | **Off-topic scope** | `genie.py` system prompt Rule 8 restricts Genie strictly to Twiggy food ordering, restaurants, menus, carts, and orders. | Politely declines off-topic requests (coding, math, trivia, writing) in one sentence and redirects to food ordering. |
 | **Order placement & replay** | `confirmation.consume_and_verify_confirmation` checks existence, row-level `user_id`, expiry (dialect-normalized UTC for SQLite/PostgreSQL), SHA-256 `cart_hash`, high-value flag, and performs an atomic `UPDATE ... WHERE used IS FALSE`. | Never holds DB credentials or direct bypass access. |
@@ -84,8 +84,8 @@ stateDiagram-v2
     TokenIssued --> RejectedExpired: now > expires_at\n(EXPIRED_CONFIRMATION)
     TokenIssued --> RejectedUser: token.user_id != caller\n(UNAUTHORIZED_USER)
     TokenIssued --> RejectedMismatch: hash != cart_hash\n(CART_MISMATCH)
-    TokenIssued --> AwaitHighValue: total > Rs 2000 & !high_value_confirmed\n(HIGH_VALUE_RECONFIRM_REQUIRED,\ntoken stays unused)
-    AwaitHighValue --> Placed: place_order(preview ID, high_value_confirmed=true,\noptional challenge ID verified if supplied)\natomic UPDATE used=true
+    TokenIssued --> AwaitHighValue: total > Rs 2000 & no matching challenge\n(HIGH_VALUE_RECONFIRM_REQUIRED,\ntoken stays unused)
+    AwaitHighValue --> Placed: place_order(preview ID, high_value_confirmed=true,\nmatching challenge ID required)\natomic UPDATE used=true
     TokenIssued --> Placed: place_order(id) for standard-value orders\natomic UPDATE used=true
     Placed --> Cancelled: cancel_order()\nif PLACED or ACCEPTED
     Placed --> [*]: Simulator advances\nACCEPTED -> PREPARING ->\nOUT_FOR_DELIVERY -> DELIVERED
@@ -98,7 +98,7 @@ stateDiagram-v2
 - **How does Genie ask versus act?** Vague first turns and edits with an empty cart get one question. Specific turns can use discovery and cart tools. Checkout uses explicit user consent and relies on the active preview stored in commerce.
 - **What failed in a live eval?** Intent 1 attempted to add an over-budget dish. The service blocked the change and the scorer recorded a missing preview. Budget and ETA limits now filter discovery as well as rejecting an unsuitable cart mutation. The official catalog had a medium-spice option meeting the other limits at the test address. The stricter spice-level-4 search returned no match.
 
-See the latest run in [README.md](README.md#measured-results).
+See the latest run in [README.md](README.md#live-evaluations).
 
 ## Historical Eval Runs
 
@@ -135,7 +135,7 @@ See the latest run in [README.md](README.md#measured-results).
 
 ## State ownership
 
-- [Conversation state](backend/app/agent/conversation.py) persists allergy restrictions and pending checkout offers. `read_checkout_offer()` preserves an unexpired offer across non-mutating informational turns as long as `cart_hash` still matches the live cart; cart mutations, order placement, or cancellation clear it. Add-item consent prepares a separate checkout preview.
+- [Conversation state](backend/app/agent/conversation.py) persists safety restrictions and lets only the immediately following turn consume a pending offer. Restriction changes invalidate commerce previews and recheck the cart. Add-item approval prepares a separate checkout preview.
 - The commerce facade delegates to [catalog](backend/app/commerce/catalog.py), [cart](backend/app/commerce/cart.py), [checkout policy](backend/app/commerce/checkout_policy.py), and [groups](backend/app/commerce/groups.py). Order creation remains in the facade and binds the preview policy and high-value challenge in a single checkout flow.
 - [Rate limiting](backend/app/auth/rate_limit.py) applies per-process fixed-window limits using `X-Forwarded-For` behind Render's proxy (including `signup: 24/min`, `login: 12/min`, and `eval: 300/min` on `/api/eval/token`).
 - Production runs [the release migration](backend/app/db/migrate.py) before serving requests, requires PostgreSQL (local SQLite enables `PRAGMA foreign_keys=ON`), and resumes pending order simulations on startup.

@@ -82,7 +82,7 @@ async function request<T>(path: string, init: RequestInit = {}, auth = true): Pr
     }
     throw new ApiError(res.status, message);
   }
-  return (await res.json()) as T;
+  return res.status === 204 ? (undefined as T) : (await res.json()) as T;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,10 +160,12 @@ export const previewOrder = (address?: string) =>
     body: JSON.stringify(address ? { address } : {}),
   });
 
-export const placeOrder = (confirmation_id: string, high_value_confirmed = false) =>
+export const logout = () => request<void>('/api/auth/logout', { method: 'POST' });
+
+export const placeOrder = (confirmation_id: string, high_value_confirmed = false, reconfirmation_id?: string) =>
   request<PlaceOrderOutput>('/api/orders/place', {
     method: 'POST',
-    body: JSON.stringify({ confirmation_id, high_value_confirmed }),
+    body: JSON.stringify({ confirmation_id, high_value_confirmed, reconfirmation_id }),
   });
 
 export const fetchOrders = () => request<OrderRecord[]>('/api/orders');

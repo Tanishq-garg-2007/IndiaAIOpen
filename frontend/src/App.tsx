@@ -21,6 +21,7 @@ import {
   getMe,
   getToken,
   login,
+  logout,
   setToken,
   signup,
   updateProfile,
@@ -112,7 +113,15 @@ export default function App() {
     }
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    try {
+      await logout();
+    } catch (error) {
+      if (!(error instanceof Error && "status" in error && error.status === 401)) {
+        alert("Could not sign out. Please try again.");
+        return;
+      }
+    }
     setToken(null);
     setUser(null);
     setCart(null);

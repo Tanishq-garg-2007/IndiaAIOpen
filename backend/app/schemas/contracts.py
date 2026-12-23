@@ -452,7 +452,7 @@ class GetMenuOutput(BaseModel):
 
 class AddToCartInput(BaseModel):
     dish_id: str
-    quantity: int = Field(default=1, ge=1, le=20)
+    quantity: int = Field(default=1, ge=0, le=20)
     replace_existing: bool = False
     set_exact_quantity: bool = False
     replace_dish_id: str | None = None
@@ -465,6 +465,13 @@ class AddToCartInput(BaseModel):
     @classmethod
     def _coerce_diet(cls, value: Any) -> Any:
         return normalize_diet_value(value)
+
+
+    @model_validator(mode="after")
+    def _validate_removal(self) -> AddToCartInput:
+        if self.quantity == 0 and (not self.set_exact_quantity or self.replace_existing or self.replace_dish_id):
+            raise ValueError("Removing a line requires set_exact_quantity=True and no replacement.")
+        return self
 
 
 class AddToCartOutput(BaseModel):

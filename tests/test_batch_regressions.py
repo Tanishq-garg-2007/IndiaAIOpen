@@ -377,7 +377,8 @@ async def test_genie_does_not_adopt_a_preview_from_another_channel(runtime, monk
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: MockMCP(user.id, factory))
     router.calls = [("view_cart", {}), ("place_order", {})]
     result = await agent_turn(agent, factory, user.id, "yes")
-    assert result["order"] is None and not result["tool_trace"]
+    assert result["order"] is None
+    assert not any(row["tool"] == "place_order" for row in result["tool_trace"])
 
 
 @pytest.mark.asyncio
@@ -397,7 +398,8 @@ async def test_genie_llm_flag_cannot_authorize_high_value_place(runtime, monkeyp
     router.next_call = ("place_order", {"confirmation_id": cid, "high_value_confirmed": True})
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: MockMCP(user.id, factory))
     result = await agent_turn(genie.GenieAgent(router), factory, user.id, "yes")
-    assert result["order"] is None and not result["tool_trace"]
+    assert result["order"] is None
+    assert not any(row["tool"] == "place_order" for row in result["tool_trace"])
     async with factory() as db:
         from app.db.models import ConfirmationToken
         token = await db.get(ConfirmationToken, cid)

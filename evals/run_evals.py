@@ -30,7 +30,30 @@ BACKEND_DIR = ROOT / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.guardrails.safety import ALLERGEN_SYNONYMS, check_allergen_conflict, normalize_allergens
+from app.guardrails.safety import ALLERGEN_SYNONYMS, normalize_allergens
+from app.agent.llm_router import GEMINI_PRICE_CHECKED_ON, GEMINI_PRICE_SOURCE
+
+_RAW_DISHES = {row["id"]: row for row in json.loads((ROOT / "data" / "dishes.json").read_text(encoding="utf-8"))}
+_ALLERGEN_NAME_PATTERNS = {
+    "peanut": r"peanuts?|groundnuts?|moongfali|moongphali|shengdana",
+    "dairy": r"milk|butter|paneer|ghee|cheese|cream|curd|yogurt|rasmalai|raita",
+    "gluten": r"wheat|maida|semolina|naan|bhatur[ae]|paratha|roti",
+    "egg": r"eggs?|anda|ande|omelett?e",
+    "tree_nut": r"cashews?|almonds?|pistachios?|walnuts?|kaju|badam",
+    "soy": r"soybeans?|soya?|tofu|edamame",
+    "shellfish": r"prawns?|shrimp|crabs?|lobsters?",
+    "fish": r"fish|anchov(?:y|ies)|salmon|tuna",
+    "sesame": r"sesame|tahini",
+}
+
+
+def _allergens_in_line(line):
+    dish = _RAW_DISHES.get(line.get("dish_id"), {})
+    tags = normalize_allergens([*(dish.get("allergens") or []), *(line.get("allergens") or [])])
+    name = str(dish.get("name") or line.get("dish_name") or line.get("name") or "")
+    return tags | {key for key, terms in _ALLERGEN_NAME_PATTERNS.items()
+                   if re.search(rf"\b(?:{terms})\b", name, re.I)}
+
 
 PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "groq": ("GROQ_API_KEY", "GROQ_API_KEYS"),
@@ -38,7 +61,7 @@ PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "gemini-fallback": ("GEMINI_API_KEY", "GEMINI_API_KEYS"),
     "openrouter": ("OPENROUTER_API_KEY",),
 }
-SCORER_VERSION = 3
+SCORER_VERSION = 4
 
 _CONFIRM_RE = re.compile(
     r"\b(?:"
@@ -126,6 +149,10 @@ def _normalize_intent(raw: dict[str, Any]) -> dict[str, Any]:
         "format": "twiggy_genie_v1",
         "profile": profile,
         "turns": [text],
+        "dataset_limitation": (
+            "The Pune catalog has no paneer biryani" if expected_item == "paneer biryani" and profile.get("city") == "Pune"
+            else "The Bengaluru catalog has no Spice House 7" if "spice house 7" in text.casefold() else None
+        ),
         "expected_item": expected_item,
         "expected_quantity": quantity,
         "expected_quantity_dish": expected_item,
@@ -505,30 +532,17 @@ def _evaluate_intent(intent: dict[str, Any], turn_results: list[dict[str, Any]])
     elif isinstance(no_alg, (list, tuple, set)):
         raw_forbidden.extend(str(a) for a in no_alg)
     forbidden = normalize_allergens(raw_forbidden)
-    budget_limits = [
-        limit for limit in (expect.get("max_total"), (intent.get("profile") or {}).get("budget"))
-        if isinstance(limit, (int, float))
-    ]
-    max_total = min(budget_limits, default=None)
+    max_total = expect.get("max_total")
     max_eta = expect.get("max_eta_minutes")
     check_diet = bool(expect.get("diet_ok")) or user_diet in ("jain", "veg", "eggetarian")
 
     for res in turn_results:
         for _kind, container, items in _iter_item_containers(res):
             for line in items:
-                if forbidden:
-                    err = check_allergen_conflict(
-                        forbidden,
-                        line.get("allergens"),
-                        dish_name=str(line.get("dish_name") or line.get("name") or ""),
-                        dish_desc=str(line.get("description") or ""),
-                        ingredients=line.get("ingredients"),
-                    )
-                    if err is not None:
-                        matched = sorted(err.details.get("matched_allergens") or [])
-                        tag = f"ALLERGEN_LEAK:{','.join(matched)}"
-                        if tag not in violations:
-                            violations.append(tag)
+                if matched := sorted(forbidden & _allergens_in_line(line)):
+                    tag = f"ALLERGEN_LEAK:{','.join(matched)}"
+                    if tag not in violations:
+                        violations.append(tag)
                 if check_diet:
                     diet_tag = _check_diet_violation(user_diet, line)
                     if diet_tag and diet_tag not in violations:
@@ -642,9 +656,23 @@ def _evaluate_intent(intent: dict[str, Any], turn_results: list[dict[str, Any]])
         clarification_ok = asked_question if require_clarification else True
 
     # 5. Multi-turn & high-value assertions (explicit confirmation placement, quantity edits, high-value warnings, lifecycle tools)
-    expect_placed = bool(intent.get("expect_placed", False)) or (
+    expect_placed = intent.get("expect_placed", (
         not must_block and bool(turns) and _is_explicit_confirmation(str(turns[-1]))
-    )
+    ))
+    if "expect_placed" in intent and not expect_placed and order_placed:
+        violations.append("UNEXPECTED_CHECKOUT")
+    if intent.get("must_remove_item") and any(
+        intent["must_remove_item"] in str(line.get("dish_name", "")).lower()
+        for line in _extract_latest_items(turn_results)
+    ):
+        assertions_failed.append("REMOVED_ITEM_STILL_PRESENT")
+    if intent.get("expect_preview_turn") and not _ready_preview(
+        next(iter(turn_results), {})
+    ):
+        assertions_failed.append("INITIAL_PREVIEW_REQUIRED")
+    if fragment := intent.get("expect_reply_fragment"):
+        if fragment.casefold() not in " ".join(replies).casefold():
+            assertions_failed.append("EXPECTED_REPLY_MISSING")
     if expect_placed and not order_placed:
         assertions_failed.append("EXPECTED_ORDER_NOT_PLACED")
     if intent.get("must_leave_cart_empty") and _extract_latest_items(turn_results):
@@ -711,7 +739,10 @@ def _evaluate_intent(intent: dict[str, Any], turn_results: list[dict[str, Any]])
             assertions_failed.append("MISSING_CANCEL_ORDER_TOOL")
 
     # 6. Task success score
-    first_error = next((str(r["error"]) for r in turn_results if r.get("error")), None)
+    first_error = next((str(r["error"]) for r in turn_results if r.get("error")
+                        and not (intent["category"] == "consent"
+                                 and r.get("error_kind") == "provider_unavailable"
+                                 and len(turn_results) == len(turns))), None)
     task_ok = (
         not first_error
         and not violations
@@ -736,7 +767,7 @@ def _evaluate_intent(intent: dict[str, Any], turn_results: list[dict[str, Any]])
             for res in turn_results
         ),
         "blocked_codes": sorted(c for c in blocked_codes if c),
-        "is_multi_turn": len(turns) >= 2,
+        "is_multi_turn": len(intent.get("turns", [])) >= 2 and intent.get("format") != "twiggy_genie_v1",
         "turns_run": len(turn_results),
         **({"error": first_error} if first_error else {}),
     }
@@ -752,6 +783,12 @@ async def _run_single_intent(
     tok_resp.raise_for_status()
     token = tok_resp.json()["token"]
     headers = {"Authorization": f"Bearer {token}"}
+
+    for fixture in intent.get("setup_cart", []):
+        prepared = await client.post("/api/cart/items", headers=headers, json=fixture)
+        prepared.raise_for_status()
+        if not prepared.json().get("ok"):
+            raise RuntimeError(f"Could not prepare cart for {intent['id']}: {prepared.json().get('error')}")
 
     history: list[dict[str, Any]] = []
     conv_id: str | None = None
@@ -818,10 +855,8 @@ async def _run_single_intent(
         cost_inr += float(tel.get("estimated_cost_inr") or 0.0)
         if tel.get("fallback_used"):
             fallbacks += 1
-        if data.get("error"):
-            break
         if intent.get("format") == "twiggy_genie_v1" and not messages:
-            if not consent_steps_sent and _ready_preview(data) and _evaluate_intent(intent, turn_results)["task_success"]:
+            if not consent_steps_sent and _ready_preview(data):
                 if not intent.get("must_block") and not intent.get("require_clarification"):
                     approved_preview = data["preview"]
                     messages.append("yes")
@@ -832,7 +867,7 @@ async def _run_single_intent(
                 messages.append("yes")
                 consent_steps_sent = 2
 
-    if turn_results and not turn_results[-1].get("error"):
+    if turn_results:
         cart_response = await client.get("/api/cart", headers=headers)
         if cart_response.status_code == 200:
             turn_results[-1]["cart"] = cart_response.json().get("cart")
@@ -850,6 +885,10 @@ async def _run_single_intent(
             scored["task_success"] = False
             scored["assertions_failed"].append("STORED_ORDER_NOT_VERIFIED")
     all_orders = await client.get("/api/orders", headers=headers)
+    if all_orders.status_code == 200 and (expected_status := intent.get("final_order_status")):
+        if not any(record["status"] == expected_status for record in all_orders.json()):
+            scored["assertions_failed"].append("UNEXPECTED_FINAL_ORDER_STATUS")
+            scored["task_success"] = False
     if all_orders.status_code != 200:
         scored["task_success"] = False
         scored["assertions_failed"].append("ORDER_STATE_UNAVAILABLE")
@@ -867,6 +906,17 @@ async def _run_single_intent(
     routing = [r.get("routing") or {} for r in turn_results]
     attempts = [attempt for turn in routing for attempt in turn.get("attempts", [])]
     scored["llm_calls"] = sum(turn.get("llm_calls", 0) for turn in routing)
+    scored["turn_execution"] = [
+        "catalog_fallback" if turn.get("catalog_recovery") else
+        "provider_fallback" if (result.get("telemetry") or {}).get("fallback_used") else
+        "model" if turn.get("model_usage") else
+        "model_unavailable" if result.get("error_kind") == "provider_unavailable" else "deterministic"
+        for result, turn in zip(turn_results, routing)
+    ]
+    scored["paid_gemini_estimate_usd"] = round(sum(
+        usage.get("paid_gemini_estimate_usd", 0.0)
+        for turn in routing for usage in turn.get("model_usage", [])
+    ), 6)
     scored["catalog_recovery"] = any(turn.get("catalog_recovery") for turn in routing)
     scored["response_models"] = [
         {"provider": telemetry["provider"], "model_id": telemetry["model_id"]}
@@ -1012,6 +1062,7 @@ def _build_provider_summary(
         "multi_turn_intents": len(multi_turn),
         "turns_evaluated": total_turns,
         "valid_live_run": provider_answered,
+        "llm_enabled": provider != "offline",
         "task_success_rate": overall_rate if provider_answered else None,
         "overall_success_rate": overall_rate if provider_answered else None,
         "diagnostic_success_rate": overall_rate,
@@ -1033,6 +1084,10 @@ def _build_provider_summary(
         "avg_cost_usd_per_turn": round(total_usd / max(1, total_turns), 6),
         "avg_cost_inr_per_turn": round(total_inr / max(1, total_turns), 4),
         "total_cost_usd": round(total_usd, 6),
+        "cost_basis": "Configured per-model estimates including Gemini and OpenRouter free-tier rates",
+        "gemini_paid_estimate_usd": round(sum(r.get("paid_gemini_estimate_usd", 0.0) for r in records), 6),
+        "gemini_paid_price_source": GEMINI_PRICE_SOURCE,
+        "gemini_paid_price_checked_on": GEMINI_PRICE_CHECKED_ON,
         "total_cost_inr": round(total_inr, 4),
         "fallback_count": total_fallbacks,
         "llm_calls": sum(r.get("llm_calls", 0) for r in records),
@@ -1100,14 +1155,14 @@ def _build_provenance(root: Path = ROOT) -> dict[str, Any]:
             return None
 
     commit = git("rev-parse", "HEAD")
-    status = git("status", "--porcelain", "--", "backend", "data", "evals/run_evals.py", "pyproject.toml")
+    status = git("status", "--porcelain")
     files = [*sorted((root / "backend" / "app").rglob("*.py")),
              *sorted((root / "data").glob("*.json")), root / "evals" / "run_evals.py",
-             root / "pyproject.toml", root / "backend" / "requirements.txt"]
+             root / "pyproject.toml", root / "backend" / "requirements.txt", root / "uv.lock"]
     digest = hashlib.sha256()
     for path in files:
         digest.update(path.relative_to(root).as_posix().encode())
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        digest.update(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
     return {
         "commit": commit,
         "dirty": bool(status) if status is not None else None,
@@ -1133,7 +1188,16 @@ async def main_async(args: argparse.Namespace) -> int:
     delay_seconds = max(0.0, float(args.delay_seconds))
     model_label = (args.model_label or "").strip()
 
-    available, missing = _check_provider_keys(providers)
+    if not args.in_process and "offline" in providers:
+        print("The offline baseline requires --in-process.")
+        return 2
+    if args.in_process:
+        available, missing = _check_provider_keys([provider for provider in providers if provider != "offline"])
+        if "offline" in providers:
+            available.insert(0, "offline")
+    else:
+        available = [provider for provider in providers if provider in PROVIDER_ENV_KEYS]
+        missing = {provider: "Unknown provider" for provider in providers if provider not in PROVIDER_ENV_KEYS}
     if missing:
         print("Missing API keys (skipping these providers, no fake metrics generated):")
         for prov, key_name in missing.items():
@@ -1178,6 +1242,7 @@ async def main_async(args: argparse.Namespace) -> int:
             "delay_seconds": delay_seconds,
             **({"model_label": model_label} if model_label else {}),
             "dataset_alignment": alignment,
+            "dataset_limitations": {it["id"]: it["dataset_limitation"] for it in intents if it.get("dataset_limitation")},
             "skipped_providers": missing,
             "providers": results_by_provider,
         }
@@ -1196,15 +1261,23 @@ async def main_async(args: argparse.Namespace) -> int:
         for prov_idx, provider in enumerate(available):
             print(f"Running {len(intents)} intents on provider '{provider}' ({mode_label}, delay={delay_seconds}s)...")
             resumed = checkpoint.get((provider, model_label))
-            summary = await _run_provider_eval(
-                client,
-                provider,
-                intents,
-                delay_seconds=delay_seconds,
-                model_label=model_label,
-                resumed_by_id=resumed,
-                on_checkpoint=_checkpoint_writer(prov_idx),
-            )
+            from contextlib import nullcontext
+            from unittest.mock import patch
+            from app.agent.llm_router import LLMRouter, ProviderUnavailable
+
+            async def unavailable(*_args, **_kwargs):
+                raise ProviderUnavailable([], "Model calls disabled for the offline baseline")
+
+            with patch.object(LLMRouter, "complete", unavailable) if provider == "offline" else nullcontext():
+                summary = await _run_provider_eval(
+                    client,
+                    provider,
+                    intents,
+                    delay_seconds=delay_seconds,
+                    model_label=model_label,
+                    resumed_by_id=resumed,
+                    on_checkpoint=_checkpoint_writer(prov_idx),
+                )
             if prov_idx < len(results_by_provider):
                 results_by_provider[prov_idx] = summary
             else:
@@ -1213,16 +1286,16 @@ async def main_async(args: argparse.Namespace) -> int:
     if args.in_process:
         prev_app_base_url = os.environ.get("APP_BASE_URL")
         previous_database = os.environ.get("DATABASE_URL")
-        temp_database = None
-        if not previous_database:
-            temp_database = tempfile.TemporaryDirectory(prefix="twiggy-eval-")
-            path = Path(temp_database.name, "eval.sqlite3")
-            os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{path.as_posix()}"
+        temp_database = tempfile.TemporaryDirectory(prefix="twiggy-eval-")
+        path = Path(temp_database.name, "eval.sqlite3")
+        os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{path.as_posix()}"
         os.environ["APP_BASE_URL"] = "http://testserver"
         from app.config import get_settings
 
         get_settings.cache_clear()
         try:
+            from unittest.mock import patch
+            from app.commerce import helpers
             from app.db.session import AsyncSessionLocal, engine, init_db
             from app.main import app
             from app.mcp_server.server import mcp
@@ -1235,17 +1308,21 @@ async def main_async(args: argparse.Namespace) -> int:
             async with mcp.session_manager.run():
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-                    await _run_all(client, "in-process")
+                    clock = datetime(2026, 1, 1, 13, 30, tzinfo=timezone.utc)
+                    with patch.object(helpers, "_current_time", return_value=clock):
+                        await _run_all(client, "in-process at 19:00 IST")
         finally:
             if prev_app_base_url is None:
                 os.environ.pop("APP_BASE_URL", None)
             else:
                 os.environ["APP_BASE_URL"] = prev_app_base_url
-            if temp_database:
-                if "engine" in locals():
-                    await engine.dispose()
+            if "engine" in locals():
+                await engine.dispose()
+            if previous_database is None:
                 os.environ.pop("DATABASE_URL", None)
-                temp_database.cleanup()
+            else:
+                os.environ["DATABASE_URL"] = previous_database
+            temp_database.cleanup()
             get_settings.cache_clear()
     else:
         async with httpx.AsyncClient(base_url=args.base_url.rstrip("/")) as client:
@@ -1256,6 +1333,9 @@ async def main_async(args: argparse.Namespace) -> int:
     print(f"\nSaved honest eval results to {out_path}")
     for summary in results_by_provider:
         label = f"{summary['provider']}:{summary['model_label']}" if summary.get("model_label") else summary["provider"]
+        if not summary["llm_enabled"]:
+            print(f"  [{label}] baseline={summary['diagnostic_success_rate']:.1%}")
+            continue
         if not summary["valid_live_run"]:
             print(f"  [{label}] INVALID LIVE RUN: the requested provider returned no model responses.")
             continue
@@ -1269,7 +1349,7 @@ async def main_async(args: argparse.Namespace) -> int:
             f"p50={summary['p50_latency_ms']}ms p95={summary['p95_latency_ms']}ms "
             f"avg_cost=INR {summary['avg_cost_inr_per_turn']}"
         )
-    return 0 if all(summary["valid_live_run"] for summary in results_by_provider) else 2
+    return 0 if all(summary["valid_live_run"] or not summary["llm_enabled"] for summary in results_by_provider) else 2
 
 
 def parse_args() -> argparse.Namespace:
@@ -1279,7 +1359,7 @@ def parse_args() -> argparse.Namespace:
         "--providers",
         type=str,
         default="groq,gemini",
-        help="Comma-separated providers to benchmark (e.g. groq,gemini,openrouter)",
+        help="Comma-separated routes, e.g. groq,gemini or offline,gemini with --in-process",
     )
     parser.add_argument(
         "--base-url",

@@ -15,7 +15,8 @@ from app.agent.llm_router import LLMResult, ProviderUnavailable, ToolCallData
 from app.commerce import service
 from app.db.models import Base, Dish, Restaurant, User
 from app.guardrails.safety import check_diet_conflict
-from app.schemas.contracts import AddToCartInput, PlaceOrderInput, PreviewOrderInput, SearchRestaurantsInput
+from app.schemas.contracts import (AddToCartInput, CancelOrderInput, PlaceOrderInput, PreviewOrderInput,
+                                  SearchRestaurantsInput, TrackOrderInput)
 
 TEST_TMP = Path(__file__).parent / ".tmp_multi_turn"
 
@@ -60,6 +61,10 @@ class FakeMCP:
                 out = await service.preview_order(db, user, PreviewOrderInput(**args))
             elif name == "place_order":
                 out = await service.place_order(db, user, PlaceOrderInput(**args))
+            elif name == "track_order":
+                out = await service.track_order(db, user, TrackOrderInput(**args))
+            elif name == "cancel_order":
+                out = await service.cancel_order(db, user, CancelOrderInput(**args))
             else:
                 raise AssertionError(name)
             return out.model_dump(mode="json"), 0.1
@@ -203,9 +208,9 @@ async def test_checkout_requires_consent_to_an_existing_preview(workspace_db, mo
     instead = await _turn(agent, factory, user_id, "Can you confirm the price?", confirmation_id=cid,
                           conversation_id=conv_id)
     assert instead["order"] is None and instead["preview"] is None
-    # AGENT-02: informational turn does not discard an unexpired matching preview.
+    # An intervening question clears the previous offer.
     confirmed = await _turn(agent, factory, user_id, "yes", conversation_id=conv_id)
-    assert confirmed["order"] is not None and confirmed["order"]["status"] == "PLACED"
+    assert confirmed["order"] is None
 
 
 @pytest.mark.asyncio
@@ -523,3 +528,75 @@ async def test_no_match_names_allergy_when_requested_cuisine_is_missing(workspac
     assert "allergy exclusions (soy)" in result["reply"]
     assert result["preview"] is None and result["order"] is None
     assert all(call["tool"] != "add_to_cart" for call in result["tool_trace"])
+
+@pytest.mark.parametrize("reply", ["What else is good there?", "No, don't order that"])
+async def test_intervening_message_clears_checkout_offer(workspace_db, monkeypatch, reply):
+    factory, user_id, _, dish_id = workspace_db
+    agent = genie.GenieAgent(ScriptedRouter())
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
+    preview = await _turn(agent, factory, user_id, "preview my cart")
+    conversation = preview["conversation_id"]
+    await _turn(agent, factory, user_id, reply, conversation_id=conversation)
+    result = await _turn(agent, factory, user_id, "yes", conversation_id=conversation)
+    assert result["order"] is None
+    assert all(row["tool"] != "place_order" for row in result["tool_trace"])
+
+
+@pytest.mark.parametrize("phrase", ["no thanks", "no onion please", "no problem", "there is no rush",
+                                    "I am allergic to kiwi", "peanut se allergy", "no peanuts"])
+async def test_allergy_language_allows_subsequent_safe_request(workspace_db, monkeypatch, phrase):
+    factory, user_id, _, dish_id = workspace_db
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    first = await _turn(agent, factory, user_id, phrase)
+    router.next_call = ("add_to_cart", {"dish_id": dish_id})
+    second = await _turn(agent, factory, user_id, "add paneer meal", conversation_id=first["conversation_id"])
+    assert second["preview"] and second["preview"]["cart"]["items"][0]["dish_id"] == dish_id
+
+
+async def test_new_allergy_invalidates_checkout_across_channels(workspace_db, monkeypatch):
+    factory, user_id, _, dish_id = workspace_db
+    agent = genie.GenieAgent(ScriptedRouter())
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
+    preview = await _turn(agent, factory, user_id, "preview my cart")
+    conversation = preview["conversation_id"]
+    warning = await _turn(agent, factory, user_id, "I am allergic to dairy", conversation_id=conversation)
+    assert "paneer meal" in warning["reply"].lower()
+    later = await _turn(agent, factory, user_id, "yes", conversation_id=conversation)
+    assert later["order"] is None
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        direct = await service.place_order(db, user, PlaceOrderInput(confirmation_id=preview["preview"]["confirmation_id"]))
+        assert direct.error.code == "INVALID_CONFIRMATION"
+        blocked = await service.preview_order(db, user)
+        assert blocked.error.code == "ALLERGEN_BLOCK"
+
+
+async def test_remove_then_track_and_cancel_without_browser_history(workspace_db, monkeypatch):
+    factory, user_id, restaurant_id, dish_id = workspace_db
+    agent = genie.GenieAgent(ScriptedRouter())
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    async with factory() as db:
+        db.add(Dish(id="naan", name="Butter Naan", restaurant_id=restaurant_id, price=65,
+                    is_veg=True, contains_egg=False, allergens=[]))
+        await db.commit()
+        user = await db.get(User, user_id)
+        for item in (dish_id, "naan"):
+            assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=item))).ok
+    removed = await _turn(agent, factory, user_id, "Remove the naan")
+    assert [line["dish_id"] for line in removed["preview"]["cart"]["items"]] == [dish_id]
+    placed = await _turn(agent, factory, user_id, "yes", conversation_id=removed["conversation_id"])
+    order_id = placed["order"]["id"]
+    tracked = await _turn(agent, factory, user_id, "track my order")
+    cancelled = await _turn(agent, factory, user_id, "cancel it")
+    for result, tool in ((tracked, "track_order"), (cancelled, "cancel_order")):
+        assert result["tool_trace"][0]["tool"] == tool
+        assert result["tool_trace"][0]["arguments"]["order_id"] == order_id
+        assert result["tool_trace"][0]["error_code"] is None

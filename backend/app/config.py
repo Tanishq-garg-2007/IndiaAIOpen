@@ -46,8 +46,9 @@ class Settings(BaseSettings):
     app_base_url: str = "http://localhost:8000"
     mcp_in_process: bool = True
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
+    mcp_allowed_hosts: str = "localhost,localhost:*,127.0.0.1,127.0.0.1:*,[::1],[::1]:*"
     simulator_step_seconds: float = 4.0
-    enforce_open_hours: bool = False
+    enforce_open_hours: bool = True
     high_value_threshold_inr: float = 2000.0
     confirmation_ttl_seconds: int = 300
     usd_to_inr: float = 84.0

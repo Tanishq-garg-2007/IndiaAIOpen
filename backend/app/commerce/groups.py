@@ -14,11 +14,10 @@ from app.commerce.cart import (
 )
 from app.commerce.checkout_policy import _cart_budget, _merge_cart_restrictions
 from app.commerce.helpers import (
-    _calc_bill, _compute_group_constraints, _effective_dish_allergens, _generate_share_code, restaurant_is_open,
+    _calc_bill, _safety_desc, _compute_group_constraints, _effective_dish_allergens, _generate_share_code, restaurant_is_open,
 )
 from app.db.models import CartItem, Dish, GroupOrder, Restaurant, User
 from app.guardrails.safety import check_allergen_conflict, check_diet_conflict, normalize_allergens, unknown_allergens
-from app.guardrails.sanitizer import sanitize_text
 from app.schemas.contracts import AddToCartOutput, CartLine, DietType, GroupMemberJoin, GroupOrderView, GuardrailError, normalize_city
 
 
@@ -229,7 +228,7 @@ async def add_group_item(
 
     union_allergens, group_diet = _compute_group_constraints(list(group.members or []))
 
-    cleaned_desc, _ = sanitize_text(dish.description)
+    cleaned_desc = _safety_desc(dish)
     diet_err = check_diet_conflict(
         group_diet,
         dish.is_veg,
@@ -355,7 +354,7 @@ async def import_group_to_host_cart(
                     message=f"Dish '{item.get('dish_name', item['dish_id'])}' is no longer available.",
                 ),
             )
-        cleaned_desc, _ = sanitize_text(dish.description)
+        cleaned_desc = _safety_desc(dish)
         diet_err = check_diet_conflict(
             group_diet,
             dish.is_veg,
