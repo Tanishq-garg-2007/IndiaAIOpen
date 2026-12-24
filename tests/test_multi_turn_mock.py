@@ -901,3 +901,21 @@ async def test_cart_edit_replace_fuzzy_matches_typo_in_mid_session(workspace_db,
     assert swapped["preview"]["cart"]["items"][0]["dish_id"] == "pbm-swap"
 
 
+@pytest.mark.asyncio
+async def test_unresolved_allergy_allows_dismissal_and_readonly_search(workspace_db, monkeypatch):
+    factory, user_id, _, _ = workspace_db
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    first = await _turn(agent, factory, user_id, "I have an allergy")
+    assert first["clarification"]
+    conv_id = first["conversation_id"]
+    asked = await _turn(agent, factory, user_id, "what are my current allergy restrictions?", conversation_id=conv_id)
+    assert not asked["clarification"]
+    browsed = await _turn(agent, factory, user_id, "find paneer under 500", conversation_id=conv_id)
+    assert "Which ingredient are you allergic to" not in browsed["reply"]
+    dismissed = await _turn(agent, factory, user_id, "no, I'm not sure, maybe nothing", conversation_id=conv_id)
+    assert "Which ingredient are you allergic to" not in dismissed["reply"]
+
+
+

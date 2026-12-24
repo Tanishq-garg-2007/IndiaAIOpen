@@ -118,7 +118,15 @@ class GenieAgent:
         current_constraints = _request_constraints(safety_text, [])
         allergy_signal = bool(_ALLERGY_SIGNAL.search(safety_text))
         is_allergy_question = allergy_signal and message.strip().endswith("?") and not current_constraints.get("exclude_allergens")
-        is_allergy_dismissal = bool(re.search(r"\b(?:no\s+(?:new\s+|other\s+)?allerg\w*|none|skip|never\s*mind)\b", safety_text, re.I))
+        is_allergy_dismissal = bool(re.search(
+            r"\b(?:no\s+(?:new\s+|other\s+)?allerg\w*|none|skip|never\s*mind|forget\s+it|"
+            r"maybe\s+nothing|nothing|not\s+sure|i\s+don['’]?t\s+know)\b",
+            safety_text, re.I,
+        ))
+        is_readonly_search = bool(
+            re.match(r"^\s*(?:find|show|search|list|browse|suggest|recommend|what|which)\b", safety_text, re.I)
+            and not re.search(r"\b(?:add|order|buy|swap|replace|place|checkout|confirm|remove|clear|double)\b", safety_text, re.I)
+        )
         if is_allergy_dismissal or is_order_refusal(message) or _PREVIEW_REQUEST_RE.fullmatch(message.strip()):
             current_constraints["clear_needs_allergen"] = True
         elif allergy_signal and not is_allergy_question and not current_constraints.get("exclude_allergens"):
@@ -153,7 +161,7 @@ class GenieAgent:
                 "clarification": False,
             }}
             return
-        if safety.pop("needs_allergen", False):
+        if safety.pop("needs_allergen", False) and not is_readonly_search:
             reply = "Which ingredient are you allergic to? I need to verify it before adding anything."
             yield {"event": "token", "data": {"text": reply}}
             await remember_turn(reply)
