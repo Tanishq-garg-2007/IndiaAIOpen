@@ -67,7 +67,7 @@ def normalize_city(city: str) -> str:
     if cleaned.lower().endswith(", india"):
         cleaned = cleaned[:-7].strip()
     if not cleaned:
-        return "Bengaluru"
+        return ""
     low = cleaned.lower()
     if low in CITY_ALIASES:
         return CITY_ALIASES[low]

@@ -137,8 +137,11 @@ def _restaurant_to_summary(
     rest: Restaurant,
     user: User,
     matching_dishes: list[DishMatch] | None = None,
+    *,
+    origin_coords: tuple[float, float] | None = None,
 ) -> RestaurantSummary:
-    distance = haversine_km(user.lat, user.lng, rest.lat, rest.lng)
+    origin_lat, origin_lng = origin_coords if origin_coords is not None else (user.lat, user.lng)
+    distance = haversine_km(origin_lat, origin_lng, rest.lat, rest.lng)
     rname, name_sanitized = sanitize_text(rest.name)
     desc, sanitized = sanitize_text(rest.description)
     return RestaurantSummary(

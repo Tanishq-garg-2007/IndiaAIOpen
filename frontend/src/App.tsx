@@ -19,6 +19,7 @@ import {
 import { ChatPanel, type ChatPanelHandle } from './components/ChatPanel';
 import { CartSidebar } from './components/CartSidebar';
 import { BenchmarkDrawer } from './components/BenchmarkDrawer';
+import { DocsDrawer } from './components/DocsDrawer';
 import { GroupOrderPage } from './components/GroupOrderPage';
 import { MenuPanel } from './components/MenuPanel';
 import { ManualCheckout } from './components/ManualCheckout';
@@ -42,6 +43,7 @@ export default function App() {
   const [conversationId, setConversationId] = useState<string | null>(() => crypto.randomUUID());
   const [latestTelemetry, setLatestTelemetry] = useState<TurnTelemetry | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [docsOpen, setDocsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [mode, setMode] = useState<ShoppingMode>('agent');
@@ -215,6 +217,7 @@ export default function App() {
         onOpenProfile={() => setProfileOpen(true)}
         onCreateGroup={handleCreateGroup}
         onOpenTelemetry={() => setDrawerOpen(true)}
+        onOpenDocs={() => setDocsOpen(true)}
         onLogout={handleLogout}
         onModeChange={changeMode}
       />
@@ -268,6 +271,8 @@ export default function App() {
         onClose={() => setDrawerOpen(false)}
         latestTelemetry={latestTelemetry}
       />
+
+      <DocsDrawer open={docsOpen} onClose={() => setDocsOpen(false)} />
 
       {profileOpen && (
         <ProfileModal

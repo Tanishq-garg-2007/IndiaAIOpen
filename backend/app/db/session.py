@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from collections.abc import AsyncGenerator
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -61,7 +62,11 @@ def _build_engine(url: str) -> AsyncEngine:
         kwargs["connect_args"] = {"check_same_thread": False}
     else:
         kwargs["pool_pre_ping"] = True
-        if sslmode in _SSL_REQUIRED_MODES:
+        if sslmode in {"verify-ca", "verify-full"}:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = sslmode == "verify-full"
+            kwargs["connect_args"] = {"ssl": ctx}
+        elif sslmode in _SSL_REQUIRED_MODES:
             kwargs["connect_args"] = {"ssl": "require"}
     engine = create_async_engine(normalized, **kwargs)
     if normalized.startswith("sqlite"):

@@ -1,4 +1,4 @@
-import { BarChart3, BookOpen, LogOut, ReceiptText, Sparkles, Users, UtensilsCrossed } from 'lucide-react';
+import { BarChart3, BookOpen, FileText, LogOut, ReceiptText, Sparkles, Users, UtensilsCrossed } from 'lucide-react';
 import type { UserProfile } from '../types';
 import { CityProfileSwitcher } from './CityProfileSwitcher';
 
@@ -10,7 +10,7 @@ const shoppingModes = [
 export type ShoppingMode = (typeof shoppingModes)[number]['id'];
 
 export function ShoppingHeader({
-  user, mode, onUserUpdated, onOpenProfile, onCreateGroup, onOpenTelemetry, onLogout, onModeChange,
+  user, mode, onUserUpdated, onOpenProfile, onCreateGroup, onOpenTelemetry, onOpenDocs, onLogout, onModeChange,
 }: {
   user: UserProfile;
   mode: ShoppingMode;
@@ -18,6 +18,7 @@ export function ShoppingHeader({
   onOpenProfile: () => void;
   onCreateGroup: () => void;
   onOpenTelemetry: () => void;
+  onOpenDocs: () => void;
   onLogout: () => void;
   onModeChange: (mode: ShoppingMode) => void;
 }) {
@@ -81,6 +82,13 @@ export function ShoppingHeader({
             <Icon className="h-4 w-4" aria-hidden /> {label}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={onOpenDocs}
+          className="inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-3 text-sm font-semibold text-stone-600 hover:bg-stone-50 hover:text-stone-900 focus-visible:outline-orange-500 sm:px-4"
+        >
+          <FileText className="h-4 w-4" aria-hidden /> Docs
+        </button>
       </nav>
     </header>
   );

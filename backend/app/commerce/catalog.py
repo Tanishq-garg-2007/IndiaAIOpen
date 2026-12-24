@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.catalog_import import CITY_COORDS
 from app.commerce.checkout_policy import _lowest_limit
 from app.commerce.helpers import (
     _calc_bill, _dish_matches_filters, _dish_to_compact_match, _dish_to_item,
@@ -60,8 +61,12 @@ async def search_restaurants(
     )
 
     matched_by_rest: dict[str, list[Dish]] = {}
+    user_city_norm = normalize_city(user.city or "")
+    cross_city = bool(city and city.lower() != "all" and city.lower() != user_city_norm.lower())
+    origin_coords = CITY_COORDS.get(city) if cross_city else None
+    origin_lat, origin_lng = origin_coords if origin_coords is not None else (user.lat, user.lng)
     dist_by_rest: dict[str, float] = {
-        r.id: haversine_km(user.lat, user.lng, r.lat, r.lng) for r in restaurants
+        r.id: haversine_km(origin_lat, origin_lng, r.lat, r.lng) for r in restaurants
     }
     need_dishes = bool(restaurants) and (
         has_dish_filter or max_eta_min is not None or params.include_matching_dishes
@@ -131,7 +136,13 @@ async def search_restaurants(
             filtered.append(rest)
         restaurants = filtered
 
-    summaries = [_restaurant_to_summary(r, user) for r in restaurants]
+    summaries = [
+        _restaurant_to_summary(
+            r, user,
+            origin_coords=(CITY_COORDS.get(r.city) if city.lower() == "all" else origin_coords),
+        )
+        for r in restaurants
+    ]
     if max_eta_min is not None:
         for summary in summaries:
             matches = matched_by_rest.get(summary.id, [])

@@ -141,10 +141,11 @@ async def update_profile(
         current_user.name = payload.name.strip() or current_user.name
     if payload.city is not None:
         raw_city = payload.city.strip()
-        if raw_city:
-            city = normalize_city(raw_city)
-            _city_coords(city)
-            current_user.city = city
+        if not raw_city:
+            raise HTTPException(status_code=422, detail="Twiggy does not serve the requested city.")
+        city = normalize_city(raw_city)
+        _city_coords(city)
+        current_user.city = city
     if payload.address is not None:
         cleaned_address = payload.address.strip()
         if not cleaned_address:
