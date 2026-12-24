@@ -44,7 +44,14 @@ def _allowed_origin_headers(scope: Scope) -> list[tuple[bytes, bytes]]:
     if not origin:
         return []
     settings = get_settings()
-    allowed = origin in settings.cors_origin_list
+    allowed_origins = set(settings.cors_origin_list)
+    if settings.app_env == "production":
+        allowed_origins.update(("http://localhost:6274", "http://127.0.0.1:6274"))
+    from urllib.parse import urlsplit as _urlsplit
+    base = _urlsplit(settings.app_base_url)
+    if base.scheme and base.netloc:
+        allowed_origins.add(f"{base.scheme}://{base.netloc}")
+    allowed = origin in allowed_origins
     if not allowed and settings.app_env != "production":
         import re as _re
         allowed = bool(_re.match(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", origin))
