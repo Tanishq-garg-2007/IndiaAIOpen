@@ -172,6 +172,14 @@ async def add_to_cart(
     exclude_allergens: list[str] | None = None,
     diet: Annotated[DietType | None, BeforeValidator(normalize_diet_value)] = None,
 ) -> AddToCartOutput:
+    if quantity == 0 and (not set_exact_quantity or replace_existing or replace_dish_id):
+        return AddToCartOutput(
+            ok=False,
+            error=GuardrailError(
+                code="QUANTITY_LIMIT",
+                message="Removing a line requires quantity=0 with set_exact_quantity=True and no replacement.",
+            ),
+        )
     params = AddToCartInput(
         dish_id=dish_id,
         quantity=quantity,

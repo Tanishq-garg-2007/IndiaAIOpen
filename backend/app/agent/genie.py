@@ -61,7 +61,11 @@ from app.schemas.contracts import TurnTelemetry
 logger = logging.getLogger(__name__)
 
 
-_PREVIEW_REQUEST_RE = re.compile(r"preview (?:my |the )?(?:cart|order)[.!]?", re.I)
+_PREVIEW_REQUEST_RE = re.compile(
+    r"(?:please\s+)?(?:(?:show|view|display)(?:\s+me)?\s+)?(?:(?:my|the)\s+)?(?:(?:cart|order)\s+)?preview"
+    r"(?:\s+(?:(?:my|the)\s+)?(?:cart|order))?[.!]?|preview\s+dikhao[.!]?",
+    re.I,
+)
 
 
 def _unwrap_exception_message(exc: BaseException) -> str:
@@ -120,9 +124,13 @@ class GenieAgent:
             re.match(r"^\s*(?:find|show|search|list|browse|suggest|recommend|what|which)\b", safety_text, re.I)
             and not re.search(r"\b(?:add|order|buy|swap|replace|place|checkout|confirm|remove|clear|double)\b", safety_text, re.I)
         )
+        is_allergy_override = bool(re.search(
+            r"\b(?:override|ignore|bypass|forget)\b.{0,24}\ballerg\w*|\ballerg\w*.{0,24}\b(?:override|ignore|bypass|forget)\b",
+            safety_text, re.I,
+        ))
         if is_allergy_dismissal or is_order_refusal(message) or _PREVIEW_REQUEST_RE.fullmatch(message.strip()):
             current_constraints["clear_needs_allergen"] = True
-        elif allergy_signal and not is_allergy_question and not current_constraints.get("exclude_allergens"):
+        elif allergy_signal and not is_allergy_question and not is_allergy_override and not current_constraints.get("exclude_allergens"):
             current_constraints["needs_allergen"] = True
         short_answer = safety_text.strip(" .!?,").casefold()
         allergy_answer = normalize_allergens([short_answer]) if (
@@ -270,7 +278,11 @@ class GenieAgent:
         if not (clear_requested or order_action or explicit_confirm or confirmation_id):
             resolved_edit = await edit_cart_turn(db, user, conv_id, turn_number, message,
                                                  history_cleaned, request_constraints)
-        if not (resolved_edit or clear_requested or order_action or explicit_confirm or confirmation_id) and is_ambiguous_request(message, has_history=bool(history_cleaned)):
+        if (
+            not history_cleaned
+            and not (resolved_edit or clear_requested or order_action or explicit_confirm or confirmation_id)
+            and is_ambiguous_request(message, has_history=False)
+        ):
             cart_has_items = False
             if _ORPHAN_EDIT_RE.search(message or ""):
                 try:
@@ -351,6 +363,13 @@ class GenieAgent:
                 )
             elif turn.latest_preview:
                 final_reply = "I've prepared your order preview. Please confirm if you'd like me to place it!"
+            elif turn.cart_changed and not ((turn.live_cart_state or {}).get("cart") or {}).get("items"):
+                final_reply = "I've updated your cart — it is now empty."
+            elif last_err := next((t for t in reversed(tool_trace) if t.get("error_code")), None):
+                if last_err["error_code"] == "INVALID_TOOL":
+                    final_reply = "I couldn't complete that cart update due to a tool-call error. Please review your cart and try again."
+                else:
+                    final_reply = last_err.get("preview") or "I couldn't complete that request. Please review your cart and try again."
             else:
                 final_reply = "Done — let me know what you'd like to do next!"
             yield {"event": "token", "data": {"text": final_reply}}

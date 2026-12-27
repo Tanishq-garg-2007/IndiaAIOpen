@@ -176,3 +176,52 @@ def test_strip_thought_blocks_and_split_stream_chunks():
     visible = "".join(chunks) + filt.flush()
     assert "secret" not in visible and "private" not in visible
     assert "hello" in visible and "visible" in visible and "end" in visible
+
+
+@pytest.mark.asyncio
+async def test_streaming_parallel_tool_calls_with_reused_index_stay_separate():
+    """Gemini SSE may emit parallel tool calls with index=0 or None — never concatenate names."""
+    class FakeFn:
+        def __init__(self, name, arguments):
+            self.name = name
+            self.arguments = arguments
+
+    class FakeTcDelta:
+        def __init__(self, index, call_id, name, arguments):
+            self.index = index
+            self.id = call_id
+            self.function = FakeFn(name, arguments)
+            self.extra_content = None
+            self.model_extra = None
+
+    class FakeChunk:
+        def __init__(self, tool_calls):
+            self.usage = None
+            self.choices = [SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=tool_calls))]
+
+    class FakeStream:
+        def __init__(self, chunks):
+            self._chunks = iter(chunks)
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                raise StopAsyncIteration
+
+    chunks = [
+        FakeChunk([FakeTcDelta(0, "call_a", "add_to_cart", '{"dish_id":"D1","quantity":1}')]),
+        FakeChunk([FakeTcDelta(0, "call_b", "add_to_cart", '{"dish_id":"D2","quantity":1}')]),
+    ]
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=AsyncMock(return_value=FakeStream(chunks)))
+        )
+    )
+    router = module.LLMRouter()
+    res = await router._call_streaming(fake_client, {"model": "m1", "messages": []}, 0.0, AsyncMock())
+    assert [(tc.id, tc.name, tc.arguments) for tc in res.tool_calls] == [
+        ("call_a", "add_to_cart", '{"dish_id":"D1","quantity":1}'),
+        ("call_b", "add_to_cart", '{"dish_id":"D2","quantity":1}'),
+    ]

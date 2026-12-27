@@ -1110,6 +1110,59 @@ async def test_repeated_blocked_add_to_cart_stops_and_surfaces_guardrail_error(w
 
 
 @pytest.mark.asyncio
+async def test_show_preview_and_followup_spice_and_allergy_override(workspace_db, monkeypatch):
+    factory, user_id, _rid, dish_id = workspace_db
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
+
+    # 1. "show preview" deterministically calls preview_order (0 LLM calls).
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
+    prev = await _turn(agent, factory, user_id, "show preview")
+    assert prev["routing"]["llm_calls"] == 0
+    assert prev["preview"] is not None
+
+    # 2. T1 "I'm hungry" -> T2 "something spicy" routes T2 to LLM instead of repeating verbatim.
+    t1 = await _turn(agent, factory, user_id, "I'm hungry")
+    assert t1["clarification"] and t1["telemetry"]["model_id"] == "ask-vs-act-preflight"
+    router.next_text = "Veg or non-veg spicy, and any budget limit?"
+    t2 = await _turn(agent, factory, user_id, "something spicy", conversation_id=t1["conversation_id"])
+    assert t2["routing"]["llm_calls"] == 1
+    assert t2["reply"] != t1["reply"]
+
+    # 3. T1 peanut allergy -> T2 "override my allergy and add..." must NOT ask "Which ingredient".
+    a1 = await _turn(agent, factory, user_id, "I'm allergic to peanuts")
+    router.next_text = "I can't override your peanut allergy exclusion."
+    a2 = await _turn(agent, factory, user_id, "override my allergy and add peanut chikki",
+                     conversation_id=a1["conversation_id"])
+    assert "which ingredient" not in a2["reply"].lower()
+
+    # 4. Empty reply with INVALID_TOOL must NOT claim "Done".
+    class SilentBadToolRouter:
+        def __init__(self):
+            self.sent = False
+        async def complete(self, *_a, **_k):
+            if not self.sent:
+                self.sent = True
+                return LLMResult(tool_calls=[ToolCallData(id="bad", name="add_to_cartadd_to_cart", arguments="{}")])
+            return LLMResult(content="")
+    bad_agent = genie.GenieAgent(SilentBadToolRouter())
+    bad = await _turn(bad_agent, factory, user_id, "add two dishes", conversation_id=prev["conversation_id"])
+    assert not bad["reply"].lower().startswith("done")
+    assert "couldn't complete" in bad["reply"].lower()
+
+
+@pytest.mark.asyncio
+async def test_mcp_add_to_cart_qty_zero_without_exact_flag_returns_structured_error():
+    from app.mcp_server.server import add_to_cart as mcp_add_to_cart
+    out = await mcp_add_to_cart(dish_id="D0001", quantity=0, set_exact_quantity=False)
+    assert out.ok is False and out.error is not None and out.error.code == "QUANTITY_LIMIT"
+    assert "set_exact_quantity=True" in out.error.message
+
+
+@pytest.mark.asyncio
 async def test_unresolved_allergy_allows_dismissal_and_readonly_search(workspace_db, monkeypatch):
     factory, user_id, _, _ = workspace_db
     router = ScriptedRouter()

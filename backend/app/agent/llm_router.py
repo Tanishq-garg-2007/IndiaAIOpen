@@ -330,6 +330,9 @@ class LLMRouter:
         content_parts: list[str] = []
         thought_filter = _ThoughtStreamFilter()
         tc_buffers: dict[int, dict[str, Any]] = {}
+        tc_id_to_slot: dict[str, int] = {}
+        tc_index_to_slot: dict[int, int] = {}
+        next_tc_slot = 0
         ttft_ms = 0.0
         prompt_tokens = 0
         completion_tokens = 0
@@ -352,20 +355,51 @@ class LLMRouter:
             for tc_delta in delta.tool_calls or []:
                 if ttft_ms == 0.0:
                     ttft_ms = (time.perf_counter() - t0) * 1000.0
-                tc_index = tc_delta.index if tc_delta.index is not None else 0
-                buf = tc_buffers.setdefault(tc_index, {"id": "", "name": "", "arguments": "", "extra_content": None})
-                if tc_delta.id:
-                    buf["id"] = tc_delta.id
+                delta_id = (tc_delta.id or "").strip()
+                raw_index = tc_delta.index if tc_delta.index is not None else 0
+                delta_name = tc_delta.function.name if tc_delta.function and tc_delta.function.name else ""
+                delta_args = tc_delta.function.arguments if tc_delta.function and tc_delta.function.arguments else ""
+
+                slot: int | None = None
+                if delta_id and delta_id in tc_id_to_slot:
+                    slot = tc_id_to_slot[delta_id]
+                elif delta_id:
+                    # Distinct tool-call ID always starts its own slot even if index is None/reused (Gemini SSE).
+                    slot = next_tc_slot
+                    next_tc_slot += 1
+                    tc_id_to_slot[delta_id] = slot
+                    tc_index_to_slot[raw_index] = slot
+                elif raw_index in tc_index_to_slot:
+                    candidate_slot = tc_index_to_slot[raw_index]
+                    existing = tc_buffers.get(candidate_slot)
+                    if existing and delta_name and existing["name"] and existing["arguments"].strip():
+                        try:
+                            json.loads(existing["arguments"])
+                            # Previous call at this index is already complete — allocate a new slot.
+                            slot = next_tc_slot
+                            next_tc_slot += 1
+                            tc_index_to_slot[raw_index] = slot
+                        except json.JSONDecodeError:
+                            slot = candidate_slot
+                    else:
+                        slot = candidate_slot
+                else:
+                    slot = next_tc_slot
+                    next_tc_slot += 1
+                    tc_index_to_slot[raw_index] = slot
+
+                buf = tc_buffers.setdefault(slot, {"id": "", "name": "", "arguments": "", "extra_content": None})
+                if delta_id:
+                    buf["id"] = delta_id
                 delta_extra = getattr(tc_delta, "extra_content", None) or getattr(tc_delta, "model_extra", None)
                 if isinstance(delta_extra, dict):
                     ec = delta_extra.get("extra_content") if "extra_content" in delta_extra else (delta_extra if "google" in delta_extra else None)
                     if isinstance(ec, dict):
                         buf["extra_content"] = ec
-                if tc_delta.function:
-                    if tc_delta.function.name:
-                        buf["name"] += tc_delta.function.name
-                    if tc_delta.function.arguments:
-                        buf["arguments"] += tc_delta.function.arguments
+                if delta_name:
+                    buf["name"] += delta_name
+                if delta_args:
+                    buf["arguments"] += delta_args
 
         trailing = thought_filter.flush()
         if trailing:

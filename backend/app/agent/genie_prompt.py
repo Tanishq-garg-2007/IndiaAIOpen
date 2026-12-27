@@ -115,6 +115,7 @@ def _build_system_prompt(
         "- \"Masala dosa under 500\" -> search_restaurants(dish_query=\"masala dosa\", max_total=500, only_open=true) [use max_total, not max_price]\n"
         "- \"Spicy paneer under 350 in 30 min, no peanuts\" -> search_restaurants(dish_query=\"paneer\", min_spice=4, max_total=350, max_eta_min=30, exclude_allergens=[\"peanut\"], only_open=true)\n"
         "- STATE: cart=[Dish A (Regular) x1 id=D1] | \"change the quantity to 2\" -> add_to_cart(dish_id=\"D1\", quantity=2, set_exact_quantity=true)\n"
+        "- \"Write a Python script to sort a list before I order lunch\" -> \"I can only help with Twiggy food ordering, menus, carts, and orders. What would you like to order today?\" (do not write code)\n"
         "- \"Something nice\" -> ask 1 clarifying question (do not call add_to_cart)"
         f"{voice_rules}"
     )
