@@ -97,6 +97,14 @@ _QUERY_FILLER_WORDS = frozenset(
         "two",
         "minutes",
         "min",
+        "that",
+        "which",
+        "this",
+        "is",
+        "are",
+        "be",
+        "arrives",
+        "arriving",
     }
 )
 

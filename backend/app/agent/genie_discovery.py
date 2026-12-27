@@ -93,7 +93,35 @@ async def prepare_model_turn(turn: GenieTurn) -> AsyncIterator[dict[str, Any]]:
                             turn.candidate = retry_candidate
                             turn.single_request.search["dish_query"] = corrected_query
             if turn.candidate is None:
-                if name := args.get("restaurant_query"):
+                # General fallback: if the regex fast path captured extra phrasing around a real
+                # dish (e.g. "paneer butter masala if available"), do not dead-end in offer_alternatives;
+                # hand the full natural-language message to the LLM instead.
+                if (dish_q := args.get("dish_query")) and len(re.findall(r"[a-z]+", str(dish_q).casefold())) >= 2:
+                    q_tokens = set(re.findall(r"[a-z]+", str(dish_q).casefold()))
+                    city = (args.get("city") or turn.user.city or "").strip()
+                    dish_names = list((await turn.db.scalars(
+                        select(Dish.name)
+                        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+                        .where(
+                            Restaurant.city == city,
+                            Restaurant.is_open.is_(True),
+                            Dish.in_stock.is_(True),
+                        )
+                    )).all())
+                    has_partial_dish = any(
+                        (d_tokens := set(re.findall(r"[a-z]+", dn.casefold())))
+                        and len(d_tokens) >= 2
+                        and d_tokens < q_tokens
+                        for dn in dish_names
+                    )
+                    if has_partial_dish:
+                        turn.single_request = None
+                        turn.model_needed = True
+                    else:
+                        async for event in offer_alternatives(turn, args):
+                            yield event
+                        turn.model_needed = False
+                elif name := args.get("restaurant_query"):
                     names = list((await turn.db.scalars(select(Restaurant.name).where(
                         Restaurant.city == turn.user.city,
                     ))).all())
@@ -109,10 +137,11 @@ async def prepare_model_turn(turn: GenieTurn) -> AsyncIterator[dict[str, Any]]:
                     else:
                         async for event in offer_alternatives(turn, args):
                             yield event
+                    turn.model_needed = False
                 else:
                     async for event in offer_alternatives(turn, args):
                         yield event
-                turn.model_needed = False
+                    turn.model_needed = False
             else:
                 compact_matches = _truncate_tool_result("search_restaurants", matches)
                 turn.candidate_ids = {

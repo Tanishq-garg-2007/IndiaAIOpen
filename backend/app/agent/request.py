@@ -12,8 +12,8 @@ NO_MATCH_PREFIX = "I couldn't find an available match"
 
 _CONFIRM_RE = re.compile(
     r"\b("
-    r"yes|yep|yeah|confirm|confirmed|place it|place order|place the order|"
-    r"go ahead|proceed|book it|pack it|order it|confirm the order|order kar\s?do|kar\s?do|haan|haa|"
+    r"yes|yep|yeah|confirm|confirmed|place it|place (?:the |this |my )?order|"
+    r"go ahead|proceed(?: with the order)?|book it|pack it|order it|confirm (?:the|this|my) order|(?:ab )?order kar\s?do|order place kar\s?do|kar\s?do|haan|haa|"
     r"theek hai|thik hai|ok order|okay order|ok place|yes confirm|sure order|sure"
     r")\b",
     re.IGNORECASE,
@@ -99,7 +99,8 @@ _FILLER_TOKENS = frozenset({
     "i", "im", "m", "me", "my", "we", "you", "your", "us", "am", "is", "are", "was",
     "a", "an", "the", "and", "or", "for", "of", "to", "in", "on", "at", "with", "from",
     "hi", "hello", "hey", "yo", "please", "pls", "plz", "can", "could", "would", "should",
-    "will", "what", "when", "just", "very", "really", "too", "so", "bit", "little",
+    "will", "what", "when", "which", "that", "this", "it", "just", "very", "really", "too", "so", "bit", "little",
+    "arrives", "arriving", "comes", "coming", "takes", "taking", "deliver", "delivers", "delivered", "delivery",
     # Generic ordering / meal / filler words
     "hungry", "starving", "feeling", "get", "give", "grab", "want", "need", "like",
     "order", "ordering", "eat", "eating", "have", "having", "suggest", "suggestion",
@@ -144,9 +145,11 @@ def is_ambiguous_request(message: str, has_history: bool = False) -> bool:
 
 
 _REFUSAL_RE = re.compile(
-    r"\s*(?:(?:no|nope|nah|nahi|nahin)[,\s]*)?(?:thanks?|not yet|hold on|wait|"
-    r"(?:don['’]?t|do not)\s+(?:order|place)(?:\s+(?:that|it|the order))?|mat karo)[.!]?\s*"
-    r"|\s*(?:no|nope|nah|nahi|nahin)[.!]?\s*",
+    r"\s*(?:(?:no|nope|nah|nahi|nahin|नहीं)[,.!\s]*)?(?:thanks?|not yet|hold on|wait|"
+    r"(?:don['’]?t|do not)\s+(?:order|place)(?:\s+(?:that|it|(?:the|this|my|an) order))?(?:\s+(?:yet|now))?|"
+    r"(?:abhi\s+)?(?:order\s+)?mat\s+(?:karo|karna)|(?:abhi\s+)?order\s+nahi(?:n)?\s+(?:karna|kar\s*do)|"
+    r"(?:अभी\s+)?(?:ऑर्डर\s+)?मत\s+(?:करो|करना))[.!।]?\s*"
+    r"|\s*(?:no|nope|nah|nahi|nahin|नहीं)[.!।]?\s*",
     re.I,
 )
 
@@ -163,6 +166,7 @@ def is_explicit_confirmation(message: str) -> bool:
     if text in (
         "confirm my order", "confirm and place my order", "yes, i explicitly approve the high value order",
         "हाँ", "हां", "जी हाँ", "ऑर्डर कर दो",
+        "हाँ, ऑर्डर कर दो", "हां, ऑर्डर कर दो", "हाँ ऑर्डर कर दो", "हां ऑर्डर कर दो",
     ):
         return True
     text = re.sub(r"\s+please$", "", text)
