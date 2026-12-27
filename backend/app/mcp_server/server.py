@@ -60,7 +60,7 @@ async def _load_authenticated_user(db) -> User:
 @mcp.tool(
     name="search_restaurants",
     description=(
-        "Search by general query, exact restaurant_query, dish_query, city, cuisine, diet, max price, min rating, "
+        "Search by general query, exact restaurant_query, dish_query, city, cuisine, diet (canonical veg/jain/eggetarian/nonveg; aliases like vegetarian/non-veg accepted), max price, min rating, "
         "min/max spice, max ETA, excluded allergens, and open status. Matching dishes are "
         "in stock and compatible with the profile. Explicit billed limits apply to the requested quantity."
     ),
@@ -205,6 +205,7 @@ async def view_cart() -> ViewCartOutput:
     description=(
         "Re-validate the user's cart against safety guardrails and issue a single-use "
         "confirmation_id bound to the exact cart hash before placing an order. "
+        "Omit address to use the saved profile address; passing an unverified address that does not match the saved address returns DELIVERY_ADDRESS_UNVERIFIED. "
         "The saved budget produces a warning to show before asking for approval. Explicit max_total and budget_override are hard limits."
     ),
 )

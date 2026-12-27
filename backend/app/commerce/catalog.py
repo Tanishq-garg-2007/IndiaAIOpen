@@ -13,6 +13,7 @@ from app.commerce.helpers import (
     restaurant_is_open,
 )
 from app.db.models import Dish, Restaurant, User
+from app.guardrails.diets import strictest_diet
 from app.guardrails.sanitizer import sanitize_text
 from app.schemas.contracts import (
     GetMenuInput, GetMenuOutput, SearchRestaurantsInput, SearchRestaurantsOutput, normalize_city,
@@ -197,7 +198,11 @@ async def search_restaurants(
     if params.cuisine:
         applied_filters["cuisine"] = params.cuisine
     if params.diet:
-        applied_filters["diet"] = params.diet.value
+        applied_filters["diet"] = (
+            strictest_diet([params.diet, user.diet]).value
+            if params.include_matching_dishes and user.diet
+            else params.diet.value
+        )
     if params.max_price is not None:
         applied_filters["max_price"] = params.max_price
     if params.include_matching_dishes or explicit_bill_filter:

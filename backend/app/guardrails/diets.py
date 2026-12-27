@@ -156,10 +156,10 @@ def check_diet_conflict(
 
     if user_diet == DietType.veg:
         if not (is_veg and not contains_egg):
-            reason = "contains egg" if contains_egg else "non-vegetarian"
+            reason = "contains egg" if contains_egg else "is non-vegetarian"
             return GuardrailError(
                 code="DIET_BLOCK",
-                message=f"Blocked: dish is {reason} and violates your Vegetarian diet preference.",
+                message=f"Blocked: dish {reason} and violates your Vegetarian diet preference.",
                 details={
                     "required_diet": user_diet.value,
                     "is_veg": is_veg,
