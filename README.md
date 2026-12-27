@@ -27,7 +27,7 @@ Genie combines recent chat history, optional semantic recall of older turns, and
 | Make several edits | “Remove Paneer Tikka and add two portions of Garlic Naan.” Genie asks before changing anything if it cannot resolve a requested edit. |
 | Undo the last edit | “Undo my last cart change.” Undo is available in the same chat if the shared cart has not changed since that edit. |
 
-Cart edits apply before checkout. Starting a new chat starts a fresh memory scope and keeps the account cart. See [Architecture](ARCHITECTURE.md#hybrid-session-memory) for retrieval and storage details.
+Cart edits apply before checkout and route through the LLM with live `STATE: cart=[...]` and authenticated `/mcp` tools (`add_to_cart` with `set_exact_quantity=true`, `quantity=0`, or `replace_dish_id`), while `undo`, `view cart`, `clear cart`, and `preview cart` stay deterministic. Starting a new chat starts a fresh memory scope and keeps the account cart. See [Architecture](ARCHITECTURE.md#hybrid-session-memory) for retrieval and storage details.
 
 ## Live Deployments & Deployment Configs
 
@@ -38,8 +38,8 @@ Deployment manifests are ready in the repo:
 | Service | Local URL | Hosted URL | Live verification |
 | --- | --- | --- | --- |
 | Frontend (React + Vite) | `http://localhost:5173` | `https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app` (alias: `https://india-ai-open.vercel.app`) | Verified (`HTTP 200`) |
-| Backend API (FastAPI) | `http://localhost:8000` | `https://twiggy-genie-judge.onrender.com` | Verified (`/health` `200 OK` at `3aa0aca`, CORS preflight `200` for both Vercel origins, `/` index `200 OK`, `/docs`) |
-| Remote MCP Endpoint | `http://localhost:8000/mcp` | `https://twiggy-genie-judge.onrender.com/mcp` | Verified (`401` + `WWW-Authenticate: Bearer` unauth, `smoke_mcp.py` passed on `3aa0aca`, `8/8` live edge cases passed) |
+| Backend API (FastAPI) | `http://localhost:8000` | `https://twiggy-genie-judge.onrender.com` | Verified (`/health` `200 OK`, CORS preflight `200` for both Vercel origins, `/` index `200 OK`, `/docs`) |
+| Remote MCP Endpoint | `http://localhost:8000/mcp` | `https://twiggy-genie-judge.onrender.com/mcp` | Verified (`401` + `WWW-Authenticate: Bearer` unauth, `smoke_mcp.py` passed, `tools/list` returns all 8 tools) |
 
 For judging, the Render Blueprint ([render.yaml](render.yaml)) provisions a separate PostgreSQL database, generates a signing secret, runs the versioned migration before starting Uvicorn, and enables eval-token issuance (`ENABLE_EVAL_TOKENS=true`). Deploy the Vercel frontend with `VITE_API_BASE_URL=https://twiggy-genie-judge.onrender.com`, and set `CORS_ORIGINS=https://india-ai-open.vercel.app,https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app` on Render. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
 
@@ -125,7 +125,7 @@ Startup (`lifespan` in `backend/app/main.py`) also runs `init_db()`, seeds autom
 Creates a fresh isolated user in the database with the exact dietary/allergen profile requested and returns a Bearer JWT valid for both `/api/...` and `/mcp`:
 
 ```bash
-curl -X POST http://localhost:8000/api/eval/token \
+curl -X POST https://twiggy-genie-judge.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{
     "diet": "jain",
@@ -134,6 +134,8 @@ curl -X POST http://localhost:8000/api/eval/token \
     "budget": 600
   }'
 ```
+
+*(For local runs, replace `https://twiggy-genie-judge.onrender.com` with `http://localhost:8000`.)*
 
 Response (`200 OK`):
 
@@ -164,7 +166,7 @@ All 8 commerce tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_car
 npx @modelcontextprotocol/inspector
 ```
 
-Select **Streamable HTTP**, set URL to `http://localhost:8000/mcp`, and add header `Authorization: Bearer <token>`.
+Select **Streamable HTTP**, set URL to `https://twiggy-genie-judge.onrender.com/mcp` (or `http://localhost:8000/mcp` locally), and add header `Authorization: Bearer <token>`.
 
 ### Claude Desktop / Cursor (`mcpServers`)
 
@@ -172,7 +174,7 @@ Select **Streamable HTTP**, set URL to `http://localhost:8000/mcp`, and add head
 {
   "mcpServers": {
     "twiggy": {
-      "url": "http://localhost:8000/mcp",
+      "url": "https://twiggy-genie-judge.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_JWT_TOKEN_FROM_EVAL_TOKEN_OR_LOGIN>"
       }
@@ -180,6 +182,8 @@ Select **Streamable HTTP**, set URL to `http://localhost:8000/mcp`, and add head
   }
 }
 ```
+
+*(For local development, use `"url": "http://localhost:8000/mcp"`.)*
 
 ## Verification
 
@@ -191,9 +195,9 @@ python scripts/verify_dataset.py
 npm --prefix frontend run build
 ```
 
-For browser regressions, run `npx playwright install chromium` and `npm run test:e2e` from `frontend/`. The suite covers Agent checkout consent, saved-city Menu browsing, the shared cart, manual checkout, Order History, and chat edits and undo. To select a local Python virtual environment, set `TWIGGY_PYTHON` to its interpreter. CI also runs browser tests against a disposable PostgreSQL service.
+For browser regressions, run `npx playwright install chromium` and `npm run test:e2e` from `frontend/`. The suite covers Agent checkout consent, saved-city Menu browsing, the shared cart, manual checkout, Order History, and sidebar quantity updates with chat clear and undo. To select a local Python virtual environment, set `TWIGGY_PYTHON` to its interpreter. CI also runs browser tests against a disposable PostgreSQL service.
 
-The official dataset contains **120 restaurants and 3,000 dishes**. The recorded dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
+The latest local backend suite passed **229/229** tests (`pytest -q`). The official dataset contains **120 restaurants and 3,000 dishes**. The recorded dataset check found **8 of 8** known injected restaurant descriptions sanitized and **0** orphan dishes.
 
 The suite covers user isolation, typed MCP schemas, diet and allergen blocks, closed restaurants, cart edits and swaps, budget and ETA controls, preview expiry and invalidation, high-value reconfirmation, and the simulator. The local SDK smoke test placed a ₹136.60 order with a 28-minute displayed ETA after an unconfirmed placement attempt was rejected.
 
