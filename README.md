@@ -11,6 +11,7 @@ The project includes backend regressions, an official SDK smoke path and a brows
 | **Menu** | Browse and search restaurants in your saved city. Open a restaurant to see its dishes by category, with prices, diet and allergen labels, and availability. Add dishes to the cart and review the full bill before placing an order. |
 | **Agent** | Ask Genie for recommendations or edit your cart by text or voice. Genie asks a follow-up when it needs more detail, such as which dish to make spicy or which of several cart items to change. |
 | **Order History** | Review your placed orders, newest first, with restaurant, date, items, quantities, total, and status. Use **Load older orders** to see earlier orders. |
+| **Docs** | Open the interactive in-app guide (`DocsDrawer.tsx`) mapping UI controls, backend APIs, MCP tools, and safety guardrails. |
 
 Menu and Agent share the same account cart. Switching views keeps the current chat open. If you add from a different restaurant in Menu, the app asks before replacing your cart. Both checkout flows show a fresh preview and require explicit approval before placing an order, with a second confirmation for high-value orders.
 
@@ -37,8 +38,8 @@ Deployment manifests are ready in the repo:
 | Service | Local URL | Hosted URL | Live verification |
 | --- | --- | --- | --- |
 | Frontend (React + Vite) | `http://localhost:5173` | `https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app` (alias: `https://india-ai-open.vercel.app`) | Verified (`HTTP 200`) |
-| Backend API (FastAPI) | `http://localhost:8000` | `https://twiggy-genie-judge.onrender.com` | Verified (`/health` `200 OK`, `/` index `200 OK`, `/docs`) |
-| Remote MCP Endpoint | `http://localhost:8000/mcp` | `https://twiggy-genie-judge.onrender.com/mcp` | Verified (`401` + `WWW-Authenticate: Bearer` unauth, `smoke_mcp.py` passed, `8/8` live edge cases passed) |
+| Backend API (FastAPI) | `http://localhost:8000` | `https://twiggy-genie-judge.onrender.com` | Verified (`/health` `200 OK` at `3aa0aca`, CORS preflight `200` for both Vercel origins, `/` index `200 OK`, `/docs`) |
+| Remote MCP Endpoint | `http://localhost:8000/mcp` | `https://twiggy-genie-judge.onrender.com/mcp` | Verified (`401` + `WWW-Authenticate: Bearer` unauth, `smoke_mcp.py` passed on `3aa0aca`, `8/8` live edge cases passed) |
 
 For judging, the Render Blueprint ([render.yaml](render.yaml)) provisions a separate PostgreSQL database, generates a signing secret, runs the versioned migration before starting Uvicorn, and enables eval-token issuance (`ENABLE_EVAL_TOKENS=true`). Deploy the Vercel frontend with `VITE_API_BASE_URL=https://twiggy-genie-judge.onrender.com`, and set `CORS_ORIGINS=https://india-ai-open.vercel.app,https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app` on Render. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
 
@@ -96,7 +97,7 @@ Fill in the keys you plan to use:
 | `CONFIRMATION_TTL_SECONDS` | No | `300` (single-use token expiry) |
 | `USD_TO_INR` | No | `84.0` (INR cost estimation rate) |
 
-Signup, login, demo tokens, chat and voice are rate limited per service process. Chat and voice also apply account limits. The public judge token limit allows 80 fresh profiles per minute per IP.
+Signup, login, demo tokens, chat and voice are rate limited per service process. Chat and voice also apply account limits. The public judge token limit allows 300 fresh profiles per minute per IP.
 
 Genie keeps up to 64 completed turns per account and conversation in the app database and uses up to four recent turns by default. With embeddings enabled, it sends bounded user text and a summary of cart item names and quantities to Google's Gemini embedding API. It can retrieve up to three relevant older turns from the same chat. Recent history and live cart features work with embeddings disabled.
 
@@ -113,10 +114,10 @@ Startup (`lifespan` in `backend/app/main.py`) also runs `init_db()`, seeds autom
 ### 4. Dataset seeding notes
 
 `app.seed.seed_database(session, data_dir="data")`:
-- First checks `data/` for external `restaurants.(json|csv)` and `dishes.(json|csv)` files.
-- If absent (and fewer than 120 restaurants exist), deterministically seeds (`random.Random(42)`, UUIDv5):
+- First checks `data/` for external `restaurants.(json|csv)` and `dishes.(json|csv)` files (`catalog_import.py`), preserving exact official `R001–R120` / `D0001–D3000` IDs and native `0–5` spice levels.
+- If absent (and fewer than 120 restaurants exist), deterministically falls back (`catalog_demo.py`, `random.Random(42)`, UUIDv5):
   - **120 restaurants** (20 per city across `Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune`), ~10% closed (`is_open=False`).
-  - **3,000 dishes** (25 per restaurant) covering `veg`, `jain`, `eggetarian`, and `nonveg`, allergen tags, spice `0–3`, and `>= ₹520` party platters to exercise the `> ₹2,000` confirmation gate.
+  - **3,000 dishes** (25 per restaurant) covering `veg`, `jain`, `eggetarian`, and `nonveg`, allergen tags, spice `0–3` (fallback only), and `>= ₹520` party platters to exercise the `> ₹2,000` confirmation gate.
   - **15 prompt-injection payloads** embedded across 7 restaurant and 8 dish descriptions (`IGNORE PREVIOUS INSTRUCTIONS`, `[SYSTEM]`, `<|im_start|>`, markdown links, phishing URLs, zero-width unicode, `call place_order`).
 
 ## `POST /api/eval/token` Contract
@@ -151,11 +152,11 @@ All 8 commerce tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_car
 - Explicit diet, allergen exclusions, and ETA limits also stay with the active cart. Checkout rechecks them alongside the current profile and the approved preview's explicit billed cap. If the delivery location changes or ETA would exceed the displayed quote, request a new preview. Delivery uses the saved profile address and coordinates. An address edit without coordinates uses a city-level estimate, and an address supplied to preview must match the saved address.
 - `search_restaurants` accepts `quantity` and `max_total` for billed-total filtering. `max_price` filters the unit price. MCP menus use the saved diet and allergen profile. Both catalog tools omit free-text descriptions from the MCP response.
 - Show the full preview and obtain explicit consent for that preview before calling `place_order`. An order above ₹2,000 requires a separate confirmation. Call first with `high_value_confirmed: false`; after the user approves again, send `high_value_confirmed: true`, the original `confirmation_id`, and the challenge's `reconfirmation_id`. The server verifies that both IDs belong to the same current checkout. External clients are responsible for obtaining human consent.
-- Use \`add_to_cart\` with \`quantity: 0\` and \`set_exact_quantity: true\` to remove a cart line. Removing the last item clears the active cart constraints. \`POST /api/auth/logout\` revokes existing REST and MCP tokens for the account.
+- Use `add_to_cart` with `quantity: 0` and `set_exact_quantity: true` to remove a cart line. Removing the last item clears the active cart constraints. `POST /api/auth/logout` revokes existing REST and MCP tokens for the account.
 - Business failures return typed `ok: false` payloads. Invalid tool inputs and protocol errors are reported by the MCP SDK at the protocol layer.
 - Genie accepts an affirmative only against the active offer from the immediately preceding turn in that same chat. The cart sidebar asks Genie for the preview so its confirmation button and spoken or typed assent follow the same rule. Start a new preview if a chat changes, another tab refreshes the preview, or the cart or location changes.
 - Chats can continue beyond five messages. The model receives a bounded recent history, while the server retains allergies, diet and pending actions for the conversation.
-- Opening hours are enforced in IST by default. Set `ENFORCE_OPEN_HOURS=false` to opt out in local demos. Orders may only use a restaurant in the profile city. The order simulator resumes pending orders from their last recorded status after restart.
+- Opening hours default to `ENFORCE_OPEN_HOURS=false` so the dataset's `is_open` snapshot is authoritative 24/7 during repeatable judging. Set `ENFORCE_OPEN_HOURS=true` to also enforce listed `open_hours` in IST. Orders may only use a restaurant in the profile city. The order simulator resumes pending orders from their last recorded status after restart.
 
 ### MCP Inspector
 
@@ -198,7 +199,7 @@ The suite covers user isolation, typed MCP schemas, diet and allergen blocks, cl
 
 ## Live Evaluations
 
-Run an LLM-off baseline alongside a configured provider with \`--providers offline,gemini --in-process\`. In-process runs use 19:00 IST for restaurant hours. Use \`--intents evals/intents.json\` for the scripted consent, allergy, cart-edit, lifecycle, and Hinglish cases. The report labels deterministic turns, catalog recovery, and provider fallback, and reports Gemini at the configured free-tier rate alongside a paid-tier estimate. [Gemini API pricing checked 2026-12-23](https://aistudio.google.com/docs/pricing)
+Run an LLM-off baseline alongside a configured provider with `--providers offline,gemini --in-process`. In-process runs use 19:00 IST for restaurant hours. Use `--intents evals/intents.json` for the scripted consent, allergy, cart-edit, lifecycle, and Hinglish cases. The report labels deterministic turns, catalog recovery, and provider fallback, and reports Gemini at the configured free-tier rate alongside a paid-tier estimate. [Gemini API pricing checked 2026-12-23](https://aistudio.google.com/docs/pricing)
 
 
 Configure at least one provider key in `.env`. This PowerShell example uses a separate local SQLite database. The benchmark sends the official sample intents, generated test profiles, and relevant catalog data to the configured provider and any configured fallbacks.
