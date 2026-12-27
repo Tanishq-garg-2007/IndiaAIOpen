@@ -22,8 +22,9 @@ from app.agent.genie_tools import _truncate_tool_result
 from app.agent.genie_turn import GenieTurn
 from app.agent.mcp_client import tools_to_openai_schema
 from app.agent.request import _CART_ORDER_WORDS_RE, NO_MATCH_PREFIX
+from app.commerce.helpers import _is_dish_safe_for_user
 from app.context.recommender import get_context_summary
-from app.db.models import Dish, Restaurant
+from app.db.models import Dish, Restaurant, User
 from app.guardrails.safety import check_allergen_conflict
 from app.guardrails.sanitizer import sanitize_text
 
@@ -94,13 +95,13 @@ async def prepare_model_turn(turn: GenieTurn) -> AsyncIterator[dict[str, Any]]:
                             turn.single_request.search["dish_query"] = corrected_query
             if turn.candidate is None:
                 # General fallback: if the regex fast path captured extra phrasing around a real
-                # dish (e.g. "paneer butter masala if available"), do not dead-end in offer_alternatives;
-                # hand the full natural-language message to the LLM instead.
+                # safe dish (e.g. "paneer butter masala if available" or "biryani quickly"),
+                # do not dead-end in offer_alternatives; hand the full message to the LLM instead.
                 if (dish_q := args.get("dish_query")) and len(re.findall(r"[a-z]+", str(dish_q).casefold())) >= 2:
                     q_tokens = set(re.findall(r"[a-z]+", str(dish_q).casefold()))
                     city = (args.get("city") or turn.user.city or "").strip()
-                    dish_names = list((await turn.db.scalars(
-                        select(Dish.name)
+                    dish_rows = list((await turn.db.scalars(
+                        select(Dish)
                         .join(Restaurant, Dish.restaurant_id == Restaurant.id)
                         .where(
                             Restaurant.city == city,
@@ -108,11 +109,27 @@ async def prepare_model_turn(turn: GenieTurn) -> AsyncIterator[dict[str, Any]]:
                             Dish.in_stock.is_(True),
                         )
                     )).all())
+                    effective_allergens = list({
+                        *(turn.user.allergens or []),
+                        *(args.get("exclude_allergens") or []),
+                    })
+                    effective_diet = str(args.get("diet") or turn.user.diet)
+                    eff_user = User(
+                        id=turn.user.id, email=turn.user.email, password_hash="",
+                        city=turn.user.city, lat=turn.user.lat, lng=turn.user.lng,
+                        diet=effective_diet, allergens=effective_allergens, budget=turn.user.budget,
+                    )
                     has_partial_dish = any(
-                        (d_tokens := set(re.findall(r"[a-z]+", dn.casefold())))
-                        and len(d_tokens) >= 2
-                        and d_tokens < q_tokens
-                        for dn in dish_names
+                        _is_dish_safe_for_user(eff_user, dish)
+                        and any(
+                            len(tok) >= 4 and tok in q_tokens
+                            for tok in re.findall(r"[a-z]+", (dish.name or "").casefold())
+                        )
+                        and not all(
+                            tok in (dish.name or "").casefold()
+                            for tok in q_tokens
+                        )
+                        for dish in dish_rows
                     )
                     if has_partial_dish:
                         turn.single_request = None
