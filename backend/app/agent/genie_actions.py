@@ -9,9 +9,7 @@ from sqlalchemy import select
 
 from app.agent.cart_edits import EditResult
 from app.agent.conversation import save_checkout_offer
-from app.agent.genie_catalog import _apply_discovery_limits, _cart_tool_args
 from app.agent.genie_turn import GenieTurn
-from app.agent.request import _HINGLISH_QUANTITIES, _QUANTITIES
 from app.db.models import Order
 from app.guardrails.sanitizer import sanitize_text
 from app.schemas.contracts import OrderStatus
@@ -23,11 +21,8 @@ async def run_actions(
     resolved_edit: EditResult | None,
     offer: dict[str, Any],
     confirmation_id: str | None,
-    named_swap: re.Match[str] | None,
-    remove_match: re.Match[str] | None,
     clear_requested: bool,
     order_action: re.Match[str] | None,
-    exact_edit: re.Match[str] | None,
     usual_request: bool,
 ) -> AsyncIterator[dict[str, Any]]:
     if resolved_edit:
@@ -95,60 +90,12 @@ async def run_actions(
         turn.final_reply_parts.append(reply)
         yield {"event": "token", "data": {"text": reply}}
 
-    if named_swap:
-        old_name, new_name = (name.strip() for name in named_swap.groups())
+    if not resolved_edit and clear_requested:
         yield {"event": "tool_start", "data": {"tool": "view_cart", "arguments": {}}}
         turn.live_cart_state, entry = await turn.call_tool("view_cart", {})
         yield {"event": "tool_result", "data": entry}
         items = (turn.live_cart_state.get("cart") or {}).get("items", [])
-        matches = [item for item in items if item["dish_name"].casefold() == old_name.casefold()]
-        if len(matches) != 1:
-            turn.final_reply_parts.append(f"I couldn’t identify one cart item called {old_name}. Which item should I replace?")
-            turn.asked_clarification = True
-        else:
-            old_item = matches[0]
-            args = _apply_discovery_limits({
-                "restaurant_id": old_item["restaurant_id"], "query": new_name, "limit": 50,
-            }, turn.request_constraints, search=False, quantity=old_item["quantity"])
-            yield {"event": "tool_start", "data": {"tool": "get_menu", "arguments": args}}
-            menu, entry = await turn.call_tool("get_menu", args)
-            yield {"event": "tool_result", "data": entry}
-            replacements = [
-                dish for dish in menu.get("dishes", [])
-                if dish.get("in_stock") and dish["name"].casefold() == new_name.casefold()
-            ]
-            if len(replacements) != 1:
-                turn.final_reply_parts.append(f"I couldn’t find one available match for {new_name} at {old_item['restaurant_name']}.")
-            elif replacements[0]["id"] == old_item["dish_id"]:
-                turn.final_reply_parts.append(f"{old_item['dish_name']} is already in your cart.")
-            else:
-                args = _cart_tool_args({
-                    "dish_id": replacements[0]["id"], "replace_dish_id": old_item["dish_id"],
-                }, turn.request_constraints)
-                yield {"event": "tool_start", "data": {"tool": "add_to_cart", "arguments": args}}
-                result, entry = await turn.call_tool("add_to_cart", args)
-                yield {"event": "tool_result", "data": entry}
-                turn.cart_changed = bool(result.get("ok"))
-                if turn.cart_changed:
-                    turn.live_cart_state = result
-                else:
-                    turn.final_reply_parts.append(entry["preview"])
-
-    if not resolved_edit and (remove_match or clear_requested):
-        yield {"event": "tool_start", "data": {"tool": "view_cart", "arguments": {}}}
-        turn.live_cart_state, entry = await turn.call_tool("view_cart", {})
-        yield {"event": "tool_result", "data": entry}
-        items = (turn.live_cart_state.get("cart") or {}).get("items", [])
-        selected = items
-        if remove_match and not clear_requested:
-            name = remove_match[1].casefold().strip()
-            selected = [item for item in items if name in item["dish_name"].casefold()]
-            if len(selected) > 1:
-                selected = [item for item in selected if item["dish_name"].casefold() == name]
-            if len(selected) != 1:
-                selected = []
-                turn.final_reply_parts.append("Which cart item should I remove? Please use its full name.")
-        for line in selected:
+        for line in items:
             args = {"dish_id": line["dish_id"], "quantity": 0, "set_exact_quantity": True}
             yield {"event": "tool_start", "data": {"tool": "add_to_cart", "arguments": args}}
             result, entry = await turn.call_tool("add_to_cart", args)
@@ -189,32 +136,6 @@ async def run_actions(
                 turn.final_reply_parts.append((result.get("error") or {}).get("message") or entry["preview"])
         elif not turn.final_reply_parts:
             turn.final_reply_parts.append("I couldn’t find an order for that request.")
-
-    if exact_edit and not resolved_edit:
-        yield {"event": "tool_start", "data": {"tool": "view_cart", "arguments": {}}}
-        turn.live_cart_state, entry = await turn.call_tool("view_cart", {})
-        yield {"event": "tool_result", "data": entry}
-        items = (turn.live_cart_state.get("cart") or {}).get("items", [])
-        quantity_text = next(value for value in exact_edit.groups() if value is not None).lower()
-        quantity = int(quantity_text) if quantity_text.isdecimal() else (
-            _QUANTITIES.get(quantity_text) or _HINGLISH_QUANTITIES[quantity_text]
-        )
-        if len(items) != 1 or not 1 <= quantity <= 20:
-            notice = "Which dish should I change, and what quantity from 1 to 20 would you like?"
-            turn.asked_clarification = True
-            turn.final_reply_parts.append(notice)
-        else:
-            args = _cart_tool_args({
-                "dish_id": items[0]["dish_id"], "quantity": quantity, "set_exact_quantity": True,
-            }, turn.request_constraints)
-            yield {"event": "tool_start", "data": {"tool": "add_to_cart", "arguments": args}}
-            result, entry = await turn.call_tool("add_to_cart", args)
-            yield {"event": "tool_result", "data": entry}
-            turn.cart_changed = bool(result.get("ok"))
-            if turn.cart_changed:
-                turn.live_cart_state = result
-            else:
-                turn.final_reply_parts.append(entry["preview"])
 
     if usual_request:
         recent = await turn.db.scalar(select(Order).where(

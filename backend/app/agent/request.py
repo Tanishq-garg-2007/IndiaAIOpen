@@ -32,7 +32,8 @@ _HINGLISH_RE = re.compile(
 )
 _CART_ORDER_WORDS_RE = re.compile(
     r"\b("
-    r"cart|confirm|confirmed|preview|checkout|edit|swap|change|remove|clear|"
+    r"cart|confirm|confirmed|preview|checkout|edit|swap|change|remove|clear|delete|drop|"
+    r"double|halve|half|aadha|"
     r"cancel|track|repeat|reorder|make\s+it|qty|quantity|replace|increase|decrease|"
     r"yes|yep|yeah|haan|haa|proceed|go\s+ahead|place|approve|reconfirm|high[\s-]?value"
     r")\b",

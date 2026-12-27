@@ -35,7 +35,6 @@ from app.agent.request import (
     _ALLERGY_SIGNAL,
     _CONJOINED_PRICE_RE,
     _ETA_CAP_RE,
-    _EXACT_QUANTITY,
     _FILLER_TOKENS,
     _FOOD_ACTION,
     _HINGLISH_RE,
@@ -63,12 +62,6 @@ logger = logging.getLogger(__name__)
 
 
 _PREVIEW_REQUEST_RE = re.compile(r"preview (?:my |the )?(?:cart|order)[.!]?", re.I)
-_NAMED_SWAP_RE = re.compile(
-    r"([^,?.!]+?)\s+(?:hata\s*do|हटा\s*दो)\s*[,।]?\s*"
-    r"(?:(?:is|us)(?:ke|ki)\s+jagah|(?:इसके|इसकी|उसके|उसकी)\s+जगह)\s+"
-    r"([^,?.!]+?)\s+(?:order|add)\s+(?:kar\s*do|कर\s*दो)",
-    re.I,
-)
 
 
 def _unwrap_exception_message(exc: BaseException) -> str:
@@ -266,12 +259,7 @@ class GenieAgent:
         tool_trace = turn.tool_trace
 
         # Deterministic Ask-vs-Act pre-flight: 0 wasted LLM/MCP calls when fresh turn has zero constraints.
-        # For orphan cart edits ("make it two") with no history, still allow editing if the live cart has items.
-        exact_edit = _EXACT_QUANTITY.fullmatch(message.strip())
-        named_swap = _NAMED_SWAP_RE.fullmatch(message.strip().rstrip(".!।"))
-        remove_match = None if named_swap else re.fullmatch(
-            r"(?:please )?remove (?:the )?(.+?)(?: from (?:my |the )?cart)?[.!]?", message.strip(), re.I,
-        )
+        # Natural-language cart edits (add/remove/swap/quantity) route to the LLM with MCP tools.
         clear_requested = bool(re.fullmatch(r"(?:please )?(?:clear|empty) (?:my |the )?cart[.!]?",
                                             message.strip(), re.I))
         order_action = re.fullmatch(
@@ -279,10 +267,10 @@ class GenieAgent:
             message.strip(), re.I,
         )
         resolved_edit = None
-        if not (named_swap or clear_requested or order_action or explicit_confirm or confirmation_id):
+        if not (clear_requested or order_action or explicit_confirm or confirmation_id):
             resolved_edit = await edit_cart_turn(db, user, conv_id, turn_number, message,
                                                  history_cleaned, request_constraints)
-        if not (resolved_edit or exact_edit or named_swap or remove_match or clear_requested or order_action or explicit_confirm or confirmation_id) and is_ambiguous_request(message, has_history=bool(history_cleaned)):
+        if not (resolved_edit or clear_requested or order_action or explicit_confirm or confirmation_id) and is_ambiguous_request(message, has_history=bool(history_cleaned)):
             cart_has_items = False
             if _ORPHAN_EDIT_RE.search(message or ""):
                 try:
@@ -290,6 +278,8 @@ class GenieAgent:
                         vc_check, _ = await turn.call_tool("view_cart", {})
                     cart_obj = vc_check.get("cart") if isinstance(vc_check, dict) else None
                     cart_has_items = bool(isinstance(cart_obj, dict) and cart_obj.get("items"))
+                    if cart_has_items:
+                        turn.live_cart_state = vc_check
                 except Exception:
                     cart_has_items = False
             if not cart_has_items:
@@ -318,16 +308,15 @@ class GenieAgent:
 
         manual_preview = bool(_PREVIEW_REQUEST_RE.fullmatch(message.strip()))
         usual_request = bool(_USUAL_REQUEST.search(message))
-        turn.model_needed = not (handle_confirmation or manual_preview or exact_edit or usual_request
-                            or resolved_edit or named_swap or remove_match or clear_requested or order_action)
+        turn.model_needed = not (handle_confirmation or manual_preview or usual_request
+                            or resolved_edit or clear_requested or order_action)
         turn_error: str | None = None
         error_kind: str | None = None
         try:
             async with _open_mcp_session(mcp_client):
                 async for event in run_actions(
                     turn, resolved_edit=resolved_edit, offer=offer, confirmation_id=confirmation_id,
-                    named_swap=named_swap, remove_match=remove_match, clear_requested=clear_requested,
-                    order_action=order_action, exact_edit=exact_edit, usual_request=usual_request,
+                    clear_requested=clear_requested, order_action=order_action, usual_request=usual_request,
                 ):
                     yield event
                 if turn.model_needed:

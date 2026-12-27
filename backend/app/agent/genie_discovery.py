@@ -21,7 +21,7 @@ from app.agent.genie_prompt import _build_system_prompt, _load_preference_memory
 from app.agent.genie_tools import _truncate_tool_result
 from app.agent.genie_turn import GenieTurn
 from app.agent.mcp_client import tools_to_openai_schema
-from app.agent.request import _CART_ORDER_WORDS_RE, NO_MATCH_PREFIX
+from app.agent.request import _CART_ORDER_WORDS_RE, _ORPHAN_EDIT_RE, NO_MATCH_PREFIX
 from app.commerce.helpers import _is_dish_safe_for_user
 from app.context.recommender import get_context_summary
 from app.db.models import Dish, Restaurant, User
@@ -220,7 +220,11 @@ async def prepare_model_turn(turn: GenieTurn) -> AsyncIterator[dict[str, Any]]:
                 f"{json.dumps(compact_matches, separators=(',', ':'))}"
             ),
         })
-    if turn.history_cleaned or _CART_ORDER_WORDS_RE.search(turn.message or ""):
+    if turn.live_cart_state is None and (
+        turn.history_cleaned
+        or _CART_ORDER_WORDS_RE.search(turn.message or "")
+        or _ORPHAN_EDIT_RE.search(turn.message or "")
+    ):
         yield {"event": "tool_start", "data": {"tool": "view_cart", "arguments": {}}}
         turn.live_cart_state, entry = await turn.call_tool("view_cart", {})
         yield {"event": "tool_result", "data": entry}

@@ -94,11 +94,17 @@ class ScriptedRouter:
         self.next_call = None
         self.next_text = None
         self.calls = []
-    async def complete(self, *_args, **_kwargs):
+        self.seen_messages = []
+    async def complete(self, messages, *_args, **_kwargs):
+        self.seen_messages.append(messages)
         call = self.calls.pop(0) if self.calls else self.next_call
         self.next_call = None
         if call:
-            return LLMResult(tool_calls=[ToolCallData(id="mock-call", name=call[0], arguments=json.dumps(call[1]))])
+            items = call if isinstance(call, list) else [call]
+            return LLMResult(tool_calls=[
+                ToolCallData(id=f"mock-call-{i}", name=name, arguments=json.dumps(args))
+                for i, (name, args) in enumerate(items)
+            ])
         text, self.next_text = self.next_text, None
         return LLMResult(content=text or "Done.")
 
@@ -173,7 +179,12 @@ async def test_same_session_replaces_paneer_tikka_with_paneer_butter_masala(work
 
     class SwapRouter(ScriptedRouter):
         async def complete(self, messages, **kwargs):
-            assert not any(message["role"] == "user" and message["content"] == swap_request for message in messages)
+            # Confirm the swap reaches the LLM with live cart state before any edit runs.
+            if (
+                not any(message["role"] == "tool" for message in messages)
+                and any(message["role"] == "user" and message["content"] == swap_request for message in messages)
+            ):
+                assert any(message["role"] == "system" and tikka_id in message["content"] for message in messages)
             return await super().complete(messages, **kwargs)
 
     router = SwapRouter()
@@ -185,6 +196,9 @@ async def test_same_session_replaces_paneer_tikka_with_paneer_butter_masala(work
     for question in ("What does ETA mean?", "Is delivery included?", "Can I still edit my cart?", "Thanks for the help"):
         await _turn(agent, factory, user_id, question, conversation_id=conversation_id)
 
+    router.calls = [("get_menu", {"restaurant_id": restaurant_id, "query": "Paneer Butter Masala"})]
+    if replacement_available:
+        router.calls.append(("add_to_cart", {"dish_id": replacement_id, "replace_dish_id": tikka_id}))
     swapped = await _turn(agent, factory, user_id, swap_request, conversation_id=conversation_id)
     if replacement_available:
         expected_cart = [(replacement_id, 1)]
@@ -230,40 +244,43 @@ async def test_session_cart_edits_clarify_preview_and_undo(workspace_db, monkeyp
 
     assert items(first) == {"Paneer Tikka": 1}
     emptied = await chat("undo")
-    assert emptied["cart"]["items"] == [] and emptied["preview"] is None
+    assert emptied["cart"]["items"] == [] and emptied["preview"] is None and emptied["routing"]["llm_calls"] == 0
     router.next_call = ("add_to_cart", {"dish_id": tikka_id, "quantity": 1})
     assert items(await chat("Ek Paneer Tikka order kar do")) == {"Paneer Tikka": 1}
     for question in ("What is ETA?", "Tell me about delivery", "Can I edit my cart?", "Thanks for the info"):
         await chat(question)
+    router.next_call = ("add_to_cart", {"dish_id": tikka_id, "quantity": 2, "set_exact_quantity": True})
     assert items(await chat("double the quantity of Paneer Tikka")) == {"Paneer Tikka": 2}
+    router.next_call = ("add_to_cart", {"dish_id": tikka_id, "quantity": 1, "set_exact_quantity": True})
     assert items(await chat("Paneer Tikka aadha kar do")) == {"Paneer Tikka": 1}
+    router.next_call = ("add_to_cart", {"dish_id": "butter", "quantity": 1})
     assert items(await chat("add one Paneer Butter Masala")) == {"Paneer Tikka": 1, "Paneer Butter Masala": 1}
 
+    router.next_text = "Which paneer dish should I double: Paneer Tikka or Paneer Butter Masala?"
     ambiguous = await chat("double paneer and add one Butter Naan")
     assert ambiguous["clarification"] and ambiguous["preview"] is None
     assert "Paneer Tikka" in ambiguous["reply"] and "Paneer Butter Masala" in ambiguous["reply"]
+    router.next_call = [
+        ("add_to_cart", {"dish_id": tikka_id, "quantity": 2, "set_exact_quantity": True}),
+        ("add_to_cart", {"dish_id": "naan", "quantity": 1}),
+    ]
     assert items(await chat("Paneer Tikka")) == {"Paneer Tikka": 2, "Paneer Butter Masala": 1, "Butter Naan": 1}
 
-    failed_batch = await chat("remove Butter Naan and add Imaginary Dish")
-    assert failed_batch["clarification"] and failed_batch["preview"] is None
-    async with factory() as db:
-        user = await db.get(User, user_id)
-        assert any(line.dish_id == "naan" for line in (await service.view_cart(db, user)).cart.items)
-
+    # Verify undo restores the entire prior snapshot after a multi-item LLM MCP edit.
+    router.next_call = [
+        ("add_to_cart", {"dish_id": "naan", "quantity": 0, "set_exact_quantity": True}),
+        ("add_to_cart", {"dish_id": tikka_id, "quantity": 3, "set_exact_quantity": True}),
+        ("add_to_cart", {"dish_id": "dal", "replace_dish_id": "butter"}),
+    ]
     updated = await chat("remove Butter Naan and set Paneer Tikka to 3 and replace Paneer Butter Masala with Dal Makhani")
     assert items(updated) == {"Paneer Tikka": 3, "Dal Makhani": 1}
     batch_undone = await chat("undo")
     assert items(batch_undone) == {"Paneer Tikka": 2, "Paneer Butter Masala": 1, "Butter Naan": 1}
-    updated = await chat("remove Butter Naan and set Paneer Tikka to 3 and replace Paneer Butter Masala with Dal Makhani")
-    assert items(updated) == {"Paneer Tikka": 3, "Dal Makhani": 1}
-    odd = await chat("reduce Paneer Tikka to half")
-    assert odd["clarification"] and "1 or 2" in odd["reply"] and odd["preview"] is None
-    assert items(await chat("2")) == {"Paneer Tikka": 2, "Dal Makhani": 1}
-    restored = await chat("undo the last cart change")
-    assert items(restored) == {"Paneer Tikka": 3, "Dal Makhani": 1}
+    assert batch_undone["routing"]["llm_calls"] == 0
 
     assert "no cart change to undo" in (await chat("undo", session="another-chat"))["reply"].lower()
-    assert items(await chat("add Butter Naan")) == {"Paneer Tikka": 3, "Dal Makhani": 1, "Butter Naan": 1}
+    router.next_call = ("add_to_cart", {"dish_id": "naan", "quantity": 1})
+    assert items(await chat("add Butter Naan")) == {"Paneer Tikka": 2, "Paneer Butter Masala": 1, "Butter Naan": 2}
     async with factory() as db:
         user = await db.get(User, user_id)
         await service.add_to_cart(db, user, AddToCartInput(dish_id="naan"))
@@ -282,7 +299,8 @@ async def test_relative_cart_edit_uses_semantic_memory_after_recent_history_roll
 
     monkeypatch.setattr(session_memory, "embed", embed)
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
-    agent = genie.GenieAgent(ScriptedRouter())
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
     async with factory() as db:
         user = await db.get(User, user_id)
         db.add(Dish(id="naan", restaurant_id=restaurant_id, name="Butter Naan", price=65, is_veg=True))
@@ -293,8 +311,11 @@ async def test_relative_cart_edit_uses_semantic_memory_after_recent_history_roll
     first = await _turn(agent, factory, user_id, "I prefer Paneer meal at lunch")
     session_id = first["conversation_id"]
     for _ in range(session_memory.RECENT_TURNS):
-        await _turn(agent, factory, user_id, "show my cart", conversation_id=session_id)
+        viewed = await _turn(agent, factory, user_id, "show my cart", conversation_id=session_id)
+        assert viewed["routing"]["llm_calls"] == 0
+    router.next_call = ("add_to_cart", {"dish_id": dish_id, "quantity": 2, "set_exact_quantity": True})
     doubled = await _turn(agent, factory, user_id, "double the same dish", conversation_id=session_id)
+    assert any("I prefer Paneer meal at lunch" in m["content"] for m in router.seen_messages[-1] if m["role"] == "system")
     assert {item["dish_id"]: item["quantity"] for item in doubled["preview"]["cart"]["items"]} == {
         dish_id: 2, "naan": 1,
     }
@@ -337,10 +358,11 @@ async def _turn(agent, factory, user_id, message, *, confirmation_id=None, high_
         )
 
 
-async def test_cart_clarification_stops_after_five_questions(workspace_db, monkeypatch):
+async def test_ambiguous_cart_edit_routes_to_llm_with_live_cart(workspace_db, monkeypatch):
     factory, user_id, restaurant_id, dish_id = workspace_db
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
-    agent = genie.GenieAgent(ScriptedRouter())
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
     async with factory() as db:
         user = await db.get(User, user_id)
         db.add(Dish(id="paneer-butter", restaurant_id=restaurant_id, name="Paneer Butter Masala", price=200, is_veg=True))
@@ -348,23 +370,17 @@ async def test_cart_clarification_stops_after_five_questions(workspace_db, monke
         for item in (dish_id, "paneer-butter"):
             assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=item))).ok
     conv = str(uuid.uuid4())
+    router.next_text = "Which paneer dish should I double: Paneer meal or Paneer Butter Masala?"
     first = await _turn(agent, factory, user_id, "Double paneer", conversation_id=conv)
-    assert first["clarification"]
-    for answer in ("Either.", "Koi bhi", "कोई भी", "Either."):
-        result = await _turn(agent, factory, user_id, answer, conversation_id=conv)
-        assert result["clarification"] and not result["preview"]
-    stopped = await _turn(agent, factory, user_id, "Either.", conversation_id=conv)
-    assert not stopped["clarification"] and "five clarification" in stopped["reply"]
-    assert stopped["preview"] is None and stopped["order"] is None
-    repeated = await _turn(agent, factory, user_id, "Either.", conversation_id=conv)
-    assert not repeated["clarification"] and not repeated["preview"]
-    async with factory() as db:
-        row = await db.get(ChatConversation, (user_id, conv))
-        assert row.cart_edit_question["expired"] and "edits" not in row.cart_edit_question
-        cart = (await service.view_cart(db, await db.get(User, user_id))).cart
-        assert {line.dish_id: line.quantity for line in cart.items} == {dish_id: 1, "paneer-butter": 1}
-    fresh = await _turn(agent, factory, user_id, "Double Paneer meal", conversation_id=conv)
-    assert fresh["preview"] and fresh["order"] is None
+    assert first["clarification"] and first["routing"]["llm_calls"] == 1
+    assert any(dish_id in m["content"] and "paneer-butter" in m["content"]
+               for m in router.seen_messages[-1] if m["role"] == "system")
+    router.next_call = ("add_to_cart", {"dish_id": dish_id, "quantity": 2, "set_exact_quantity": True})
+    resolved = await _turn(agent, factory, user_id, "Paneer meal", conversation_id=conv)
+    assert resolved["preview"] and resolved["order"] is None
+    assert {line["dish_id"]: line["quantity"] for line in resolved["preview"]["cart"]["items"]} == {
+        dish_id: 2, "paneer-butter": 1,
+    }
 
 
 async def test_natural_and_stale_confirmation_never_requires_model(workspace_db, monkeypatch):
@@ -668,7 +684,8 @@ async def test_warnings_are_actionable_in_the_same_conversation(workspace_db, mo
 async def test_eight_quantity_edits_and_checkout_share_one_chat(workspace_db, monkeypatch):
     factory, user_id, _, dish_id = workspace_db
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
-    agent = genie.GenieAgent(ScriptedRouter())
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
     async with factory() as db:
         user = await db.get(User, user_id)
         assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
@@ -677,11 +694,13 @@ async def test_eight_quantity_edits_and_checkout_share_one_chat(workspace_db, mo
     for number in range(2, 10):
         quantity = number % 2 + 1
         message = "do kar do" if number == 3 else f"make it {quantity}"
+        router.next_call = ("add_to_cart", {"dish_id": dish_id, "quantity": quantity, "set_exact_quantity": True})
         result = await _turn(agent, factory, user_id, message, conversation_id=cid,
                              voice_mode=number == 3)
         assert result["turn_number"] == number
         assert result["preview"]["cart"]["items"][0]["quantity"] == quantity
-        assert result["routing"]["llm_calls"] == 0
+        assert result["routing"]["llm_calls"] == 1
+        assert any(t["tool"] == "add_to_cart" for t in result["tool_trace"])
     approved = await _turn(agent, factory, user_id, "haan kar do", conversation_id=cid)
     assert approved["order"]["items"][0]["quantity"] == 2
     fresh = await _turn(agent, factory, user_id, "I'm hungry")
@@ -949,7 +968,8 @@ async def test_new_allergy_invalidates_checkout_across_channels(workspace_db, mo
 
 async def test_remove_then_track_and_cancel_without_browser_history(workspace_db, monkeypatch):
     factory, user_id, restaurant_id, dish_id = workspace_db
-    agent = genie.GenieAgent(ScriptedRouter())
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
     async with factory() as db:
         db.add(Dish(id="naan", name="Butter Naan", restaurant_id=restaurant_id, price=65,
@@ -958,8 +978,10 @@ async def test_remove_then_track_and_cancel_without_browser_history(workspace_db
         user = await db.get(User, user_id)
         for item in (dish_id, "naan"):
             assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=item))).ok
+    router.next_call = ("add_to_cart", {"dish_id": "naan", "quantity": 0, "set_exact_quantity": True})
     removed = await _turn(agent, factory, user_id, "Remove the naan")
     assert [line["dish_id"] for line in removed["preview"]["cart"]["items"]] == [dish_id]
+    assert any(t["tool"] == "add_to_cart" for t in removed["tool_trace"])
     placed = await _turn(agent, factory, user_id, "yes", conversation_id=removed["conversation_id"])
     order_id = placed["order"]["id"]
     tracked = await _turn(agent, factory, user_id, "track my order")
@@ -1018,11 +1040,73 @@ async def test_cart_edit_replace_fuzzy_matches_typo_in_mid_session(workspace_db,
         await db.commit()
         user = await db.get(User, user_id)
         assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id))).ok
-    agent = genie.GenieAgent(ScriptedRouter())
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
     monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    router.next_call = ("add_to_cart", {"dish_id": "pbm-swap", "replace_dish_id": dish_id})
     swapped = await _turn(agent, factory, user_id, "swap paneer meal with panner butter masala")
+    assert swapped["routing"]["llm_calls"] == 1
     assert swapped["preview"] is not None
     assert swapped["preview"]["cart"]["items"][0]["dish_id"] == "pbm-swap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phrase", [
+    "Please change the quantity to 2",
+    "Please change rasmalai quantity to 2",
+    "Yes rasmalai only",
+    "Rasmalai",
+])
+async def test_single_item_cart_edit_phrases_route_to_llm_with_live_cart(workspace_db, monkeypatch, phrase):
+    factory, user_id, restaurant_id, _ = workspace_db
+    async with factory() as db:
+        db.add(Dish(
+            id="rasmalai-reg", name="Rasmalai (Regular)", restaurant_id=restaurant_id,
+            price=126, is_veg=True, contains_egg=False, allergens=["dairy"], in_stock=True,
+        ))
+        await db.commit()
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id="rasmalai-reg"))).ok
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    router.next_call = ("add_to_cart", {"dish_id": "rasmalai-reg", "quantity": 2, "set_exact_quantity": True})
+    result = await _turn(agent, factory, user_id, phrase, history=[
+        {"role": "user", "content": "I want to have one rasmalai under 400 ruppee"},
+        {"role": "assistant", "content": "Your cart total is ₹172.30. Review the preview and reply yes to confirm."},
+    ])
+    assert result["routing"]["llm_calls"] == 1
+    assert result["order"] is None
+    assert result["clarification"] is False
+    assert result["preview"]["cart"]["items"][0]["dish_id"] == "rasmalai-reg"
+    assert result["preview"]["cart"]["items"][0]["quantity"] == 2
+    assert any("Rasmalai (Regular) x1 id=rasmalai-reg" in m["content"]
+               for m in router.seen_messages[-1] if m["role"] == "system")
+
+
+@pytest.mark.asyncio
+async def test_repeated_blocked_add_to_cart_stops_and_surfaces_guardrail_error(workspace_db, monkeypatch):
+    factory, user_id, _rid, dish_id = workspace_db
+    router = ScriptedRouter()
+    agent = genie.GenieAgent(router)
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_kw: FakeMCP(user_id, factory))
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id, max_total=800))).ok
+    # Simulate an LLM stubbornly retrying the same over-budget call.
+    router.calls = [
+        ("add_to_cart", {"dish_id": dish_id, "quantity": 2, "set_exact_quantity": True})
+        for _ in range(5)
+    ]
+    result = await _turn(agent, factory, user_id, "Please change the quantity to 2", history=[
+        {"role": "user", "content": "Add one paneer meal under 800"},
+    ])
+    add_calls = [t for t in result["tool_trace"] if t["tool"] == "add_to_cart"]
+    assert len(add_calls) == 2
+    assert all(t["error_code"] == "BUDGET_WARNING" for t in add_calls)
+    assert result["routing"]["llm_calls"] == 2
+    assert "exceed" in result["reply"].lower() or "budget" in result["reply"].lower() or "limit" in result["reply"].lower()
+    assert result["order"] is None
 
 
 @pytest.mark.asyncio

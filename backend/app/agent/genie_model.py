@@ -279,6 +279,27 @@ async def run_model_loop(
                         for dish in restaurant.get("matching_dishes", [])[:3]:
                             if dish.get("dish_id"):
                                 turn.suggested_dishes[dish["dish_id"]] = (dish, restaurant.get("name") or "")
+            if (
+                exec_name == "add_to_cart"
+                and not tool_payload.get("ok")
+                and trace_entry.get("error_code") in {
+                    "BUDGET_WARNING", "ETA_LIMIT_EXCEEDED", "QUANTITY_LIMIT",
+                    "ALLERGEN_BLOCK", "DIET_BLOCK", "CLOSED_RESTAURANT",
+                }
+                and any(
+                    prev is not trace_entry
+                    and prev.get("tool") == "add_to_cart"
+                    and prev.get("error_code") == trace_entry.get("error_code")
+                    and prev.get("arguments") == exec_args
+                    for prev in turn.tool_trace
+                )
+            ):
+                err_msg = (tool_payload.get("error") or {}).get("message") or trace_entry["preview"]
+                turn.final_reply_parts[:] = [err_msg]
+                yield {"event": "token", "data": {"text": err_msg}}
+                no_catalog_match = True
+                break
+
             if exec_name == "add_to_cart" and trace_entry["error_code"] == "CART_MISMATCH":
                 details = (tool_payload.get("error") or {}).get("details") or {}
                 if details.get("new_restaurant_id"):
@@ -353,7 +374,7 @@ async def run_model_loop(
                 "content": json.dumps(llm_payload, default=str, separators=(",", ":")),
             })
 
-        if turn.pending_add or no_catalog_match or turn.latest_preview or (turn.cart_changed and not re.search(r"\b(?:and|also)\b", turn.message, re.I)):
+        if turn.pending_add or no_catalog_match or turn.latest_preview or (turn.cart_changed and not re.search(r"\b(?:and|also|aur|then)\b|और|,", turn.message, re.I)):
             break
 
     # Only publish model prose once it has survived the tool-state checks. Failed provider
