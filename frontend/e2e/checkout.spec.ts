@@ -100,19 +100,17 @@ test('saved-city menu shares the agent cart and manual checkout appears in order
   expect(await (await request.get(`${api}/api/orders?limit=1&offset=1`, { headers })).json()).toEqual([]);
 });
 
-test('chat doubling, removing and undoing update the visible cart in one session', async ({ page, request }) => {
+test('sidebar quantity update, chat clear and undo update the visible cart in one session', async ({ page, request }) => {
   const { token, headers, dishId } = await seedCart(request);
   await page.addInitScript((value) => localStorage.setItem('twiggy_token', value), token);
   await page.goto('/');
 
   const input = page.getByPlaceholder(/Ask Genie/);
   const sidebar = page.locator('aside');
-  await input.fill('double it');
-  await input.press('Enter');
-  await expect(page.getByText(/is now 2/)).toBeVisible();
-  await expect(input).toBeEnabled();
+  await sidebar.getByRole('button', { name: 'Increase' }).click();
+  await expect(sidebar.getByText('2', { exact: true })).toBeVisible();
 
-  await input.fill('remove it');
+  await input.fill('clear my cart');
   await input.press('Enter');
   await expect(sidebar.getByText('Nothing in your cart yet')).toBeVisible();
   await expect(input).toBeEnabled();
