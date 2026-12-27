@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Loader2, Sparkles, UtensilsCrossed } from 'lucide-react';
+import { Loader2, Sparkles } from 'lucide-react';
 import { createEvalToken, login, signup } from '../api';
 import { COMMON_ALLERGENS, type DietType, type UserProfile } from '../types';
 import { CityField } from './CityField';
+import { TwiggyLogo } from './TwiggyLogo';
 
 export function AuthGate({
   onAuthenticated,
@@ -75,9 +76,7 @@ export function AuthGate({
     <div className="flex min-h-screen items-center justify-center bg-[#FAFAF8] p-4">
       <div className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-6 shadow-xl shadow-stone-900/5 sm:p-8">
         <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-orange-500 to-amber-500 text-white shadow-md shadow-orange-500/20">
-            <UtensilsCrossed className="h-5 w-5" />
-          </div>
+          <TwiggyLogo className="h-11 w-11" />
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-stone-900">Twiggy</h1>
             <p className="text-xs text-stone-500">AI food ordering with code-level safety guards</p>

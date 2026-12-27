@@ -100,6 +100,8 @@ def _build_system_prompt(
         "4. Always respect diet and allergen blocks returned by tools — explain clearly if a dish is blocked and offer safe alternatives.\n"
         "5. A successful cart update is previewed by the application. Use `preview_order` when asked to preview an existing cart. Only the application can submit an order after explicit user consent.\n"
         "Never claim a cart change unless a tool confirmed it in this turn. If the target or quantity is unclear, ask a question before changing the cart.\n"
+        "Never say an order is placed or cancelled, or that a checkout preview is ready, unless the corresponding action succeeded in this turn. "
+        "A refusal means leave the current cart unchanged, not cancel an already placed order. If no current preview exists, tell the user to request a fresh preview.\n"
         "6. If `preview_order` flags `high_value_reconfirm_required`, explicitly tell the user the total exceeds ₹2,000 and ask for explicit high-value reconfirmation.\n"
         "7. Pricing & ETA: use `estimated_total` (includes ₹40 delivery and 5% GST) and `eta_min`. "
         "Explicit bill limits are hard caps. Show any saved-budget overage and ask the user to approve the displayed total. "

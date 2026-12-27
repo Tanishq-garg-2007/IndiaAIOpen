@@ -313,6 +313,19 @@ def test_mutations_negations_and_questions_are_not_assent(message):
     assert not genie.is_explicit_confirmation(message)
 
 
+@pytest.mark.parametrize("message", [
+    "Yes, place this order.", "Yes, confirm this order", "Haan, ab order kar do", "हाँ, ऑर्डर कर दो",
+])
+def test_natural_checkout_affirmatives(message):
+    assert genie.is_explicit_confirmation(message)
+
+
+@pytest.mark.parametrize("message", ["No. Abhi order mat karo.", "नहीं, अभी ऑर्डर मत करो।", "No, do not place an order yet."])
+def test_mixed_language_checkout_refusal(message):
+    assert genie.is_order_refusal(message)
+    assert not genie.is_explicit_confirmation(message)
+
+
 async def _turn(agent, factory, user_id, message, *, confirmation_id=None, high_value_confirmed=False,
                 history=None, conversation_id=None, voice_mode=False):
     async with factory() as db:
@@ -322,6 +335,117 @@ async def _turn(agent, factory, user_id, message, *, confirmation_id=None, high_
             high_value_confirmed=high_value_confirmed, persist_telemetry=False,
             conversation_id=conversation_id, voice_mode=voice_mode,
         )
+
+
+async def test_cart_clarification_stops_after_five_questions(workspace_db, monkeypatch):
+    factory, user_id, restaurant_id, dish_id = workspace_db
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    agent = genie.GenieAgent(ScriptedRouter())
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        db.add(Dish(id="paneer-butter", restaurant_id=restaurant_id, name="Paneer Butter Masala", price=200, is_veg=True))
+        await db.commit()
+        for item in (dish_id, "paneer-butter"):
+            assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=item))).ok
+    conv = str(uuid.uuid4())
+    first = await _turn(agent, factory, user_id, "Double paneer", conversation_id=conv)
+    assert first["clarification"]
+    for answer in ("Either.", "Koi bhi", "कोई भी", "Either."):
+        result = await _turn(agent, factory, user_id, answer, conversation_id=conv)
+        assert result["clarification"] and not result["preview"]
+    stopped = await _turn(agent, factory, user_id, "Either.", conversation_id=conv)
+    assert not stopped["clarification"] and "five clarification" in stopped["reply"]
+    assert stopped["preview"] is None and stopped["order"] is None
+    repeated = await _turn(agent, factory, user_id, "Either.", conversation_id=conv)
+    assert not repeated["clarification"] and not repeated["preview"]
+    async with factory() as db:
+        row = await db.get(ChatConversation, (user_id, conv))
+        assert row.cart_edit_question["expired"] and "edits" not in row.cart_edit_question
+        cart = (await service.view_cart(db, await db.get(User, user_id))).cart
+        assert {line.dish_id: line.quantity for line in cart.items} == {dish_id: 1, "paneer-butter": 1}
+    fresh = await _turn(agent, factory, user_id, "Double Paneer meal", conversation_id=conv)
+    assert fresh["preview"] and fresh["order"] is None
+
+
+async def test_natural_and_stale_confirmation_never_requires_model(workspace_db, monkeypatch):
+    factory, user_id, _, dish_id = workspace_db
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    class NoModel:
+        async def complete(self, *args, **kwargs):
+            raise AssertionError("Checkout and refusal must not require an LLM")
+    agent = genie.GenieAgent(NoModel())
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        assert (await service.add_to_cart(db, user, AddToCartInput(dish_id=dish_id, quantity=4))).ok
+    conv = str(uuid.uuid4())
+    assert (await _turn(agent, factory, user_id, "preview my cart", conversation_id=conv))["preview"]
+    refused = await _turn(agent, factory, user_id, "No. Abhi order mat karo.", conversation_id=conv)
+    assert "haven't placed or cancelled" in refused["reply"] and not refused["order"]
+    stale = await _turn(agent, factory, user_id, "Yes, place this order.", conversation_id=conv)
+    assert not stale["order"] and not stale["preview"] and "no pending offer" in stale["reply"]
+    assert not stale["tool_trace"]
+    assert (await _turn(agent, factory, user_id, "preview my cart", conversation_id=conv))["preview"]
+    first = await _turn(agent, factory, user_id, "Yes, place this order.", conversation_id=conv)
+    assert not first["order"] and first["reconfirmation_id"]
+    second = await _turn(agent, factory, user_id, "हाँ, ऑर्डर कर दो", conversation_id=conv)
+    assert second["order"]
+    replay = await _turn(agent, factory, user_id, "yes", conversation_id=conv)
+    assert not replay["order"] and not replay["preview"]
+
+
+@pytest.mark.parametrize("model_reply, expected", [
+    ("I've prepared your order preview. Please confirm if you'd like me to place it!", "haven't issued a checkout preview"),
+    ("Order cancelled. Your cart remains saved.", "haven't cancelled an order"),
+    ("Order placed successfully.", "haven't placed an order"),
+])
+async def test_model_checkout_claims_grounded_before_streaming(workspace_db, monkeypatch, model_reply, expected):
+    factory, user_id, _, _ = workspace_db
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    class ClaimRouter:
+        async def complete(self, *args, **kwargs):
+            if callback := kwargs.get("on_token"):
+                await callback(model_reply)
+            return LLMResult(content=model_reply, provider="groq", model_id="mock")
+    agent = genie.GenieAgent(ClaimRouter())
+    async with factory() as db:
+        user = await db.get(User, user_id)
+        events = [event async for event in agent.stream_turn(db=db, user=user,
+                    message="I have a question about my order status", persist_telemetry=False)]
+    done = events[-1]["data"]
+    assert expected in done["reply"] and not done["preview"] and not done["order"]
+    assert all(model_reply not in event["data"]["text"] for event in events if event["event"] == "token")
+
+
+async def test_model_clarifying_question_sets_metadata(workspace_db, monkeypatch):
+    factory, user_id, _, _ = workspace_db
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: FakeMCP(user_id, factory))
+    router = ScriptedRouter()
+    router.next_text = "What kind of cuisine would you prefer?"
+    result = await _turn(genie.GenieAgent(router), factory, user_id, "I'm undecided about cuisine")
+    assert result["clarification"] and result["routing"]["llm_calls"] == 1
+    assert result["order"] is None and result["preview"] is None
+
+
+async def test_catalog_read_survives_model_failure_after_tool(workspace_db, monkeypatch):
+    factory, user_id, _, _ = workspace_db
+    monkeypatch.setattr(genie, "TwiggyMCPClient", lambda **_: CatalogMCP(user_id, factory))
+    class OutageAfterSearch:
+        calls = 0
+        async def complete(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(provider="groq", model_id="mock", tool_calls=[ToolCallData(
+                    id="search-1", name="search_restaurants", arguments=json.dumps({
+                        "dish_query": "Paneer meal", "only_open": True, "include_matching_dishes": True,
+                    }),
+                )])
+            raise ProviderUnavailable([{"provider": "gemini", "reason": "BadRequestError", "status": 400}])
+    result = await _turn(genie.GenieAgent(OutageAfterSearch()), factory, user_id,
+                         "Show me available Paneer meal options and prices; do not add anything.")
+    assert result["routing"]["catalog_recovery"]
+    assert "Paneer meal" in result["reply"] and "haven't added or ordered anything" in result["reply"]
+    assert not result["preview"] and not result["order"]
+    assert not any(entry["tool"] in ("add_to_cart", "place_order") for entry in result["tool_trace"])
 
 
 @pytest.mark.asyncio

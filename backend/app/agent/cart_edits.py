@@ -26,6 +26,12 @@ _UNDO = re.compile(r"(?:please )?(?:undo(?: (?:it|(?:my |the )?last (?:cart )?(?
 _COMPLEX_REFERENCE = re.compile(r"\b(?:earlier|liked|mentioned|suggested|cheaper|previously)\b", re.I)
 _UNNAMED_DISH = re.compile(r"\b(?:something|anything|whatever|kuch|koi)\b|कुछ|कोई", re.I)
 _SPLIT = re.compile(r"\s*(?:[,;]|\band then\b|\bthen\b|\band\b|\baur\b|और)\s*", re.I)
+MAX_CART_CLARIFICATIONS = 5
+_AMBIGUOUS_CHOICES = {"both", "either", "any", "whichever", "not sure", "dono", "koi bhi", "कोई भी", "दोनों", "पता नहीं"}
+_CLARIFICATION_LIMIT_REPLY = (
+    "I couldn't resolve that cart edit after five clarification questions. "
+    "I haven't changed your cart. Please start a new request with the exact dish and quantity."
+)
 
 
 @dataclass
@@ -240,8 +246,19 @@ async def edit_cart_turn(
     scope = conversation_scope(user, conversation_id)
     pending = await db.scalar(select(ChatConversation.cart_edit_question).where(*scope)) if turn > 1 else None
     continued = False
+
+    async def finish_unresolved() -> EditResult:
+        await db.execute(update(ChatConversation).where(*scope, ChatConversation.turns == turn)
+                         .values(cart_edit_question={"turn": turn, "expired": True, "options": pending.get("options", [])}))
+        await db.commit()
+        return EditResult(reply=_CLARIFICATION_LIMIT_REPLY)
+
     if request is None and pending and pending["turn"] == turn - 1:
         answer = _name(message.rstrip(".!।"))
+        if pending.get("expired"):
+            if answer in _AMBIGUOUS_CHOICES or any(answer == _name(option) for option in pending.get("options", [])):
+                return await finish_unresolved()
+            return None
         if pending["field"] == "quantity":
             answer = str(_number(answer)) if re.fullmatch(_NUMBER, answer) else answer
         choice = next((option for option in pending["options"] if answer == _name(option)), None)
@@ -254,9 +271,12 @@ async def edit_cart_turn(
                 setattr(edit, pending["field"], choice)
             limits = {**pending["limits"], **limits}
             continued = True
-        elif answer in {"both", "either", "any", "whichever", "not sure", "dono", "koi bhi"}:
+        elif answer in _AMBIGUOUS_CHOICES:
+            count = pending.get("clarification_count", 1)
+            if count >= MAX_CART_CLARIFICATIONS:
+                return await finish_unresolved()
             await db.execute(update(ChatConversation).where(*scope, ChatConversation.turns == turn)
-                             .values(cart_edit_question={**pending, "turn": turn}))
+                             .values(cart_edit_question={**pending, "turn": turn, "clarification_count": count + 1}))
             await db.commit()
             return EditResult(reply=f"Which option should I use? {', '.join(pending['options'])}.", clarification=True)
     if request is None:
@@ -284,12 +304,16 @@ async def edit_cart_turn(
         return None
 
     async def ask(index: int, field: str, options: list[str], question: str) -> EditResult:
+        count = pending.get("clarification_count", 1) if continued else 0
+        if count >= MAX_CART_CLARIFICATIONS:
+            return await finish_unresolved()
         if options and len(set(map(_name, options))) == len(options):
             await db.execute(update(ChatConversation).where(
                 *scope, ChatConversation.turns == turn,
             ).values(cart_edit_question={
                 "turn": turn, "revision": before.revision, "edits": [asdict(edit) for edit in request],
                 "index": index, "field": field, "options": options, "limits": limits,
+                "clarification_count": count + 1,
             }))
             await db.commit()
         return EditResult(reply=question, clarification=True)
@@ -351,9 +375,10 @@ async def edit_cart_turn(
         exact = [dish for dish in candidates if _name(dish[1]) == _name(name)]
         candidates = exact or candidates
         if len(candidates) != 1:
-            if candidates and len({_name(dish[1]) for dish in candidates}) == 1 and not restaurant_id:
+            if candidates and len({_name(dish[1]) for dish in candidates}) == 1 and not restaurant_id and not edit.restaurant:
                 restaurants = list(dict.fromkeys(dish[3] for dish in candidates))
-                return await ask(index, "restaurant", restaurants, f"Which restaurant for {name}? {', '.join(restaurants)}?")
+                if len(restaurants) > 1:
+                    return await ask(index, "restaurant", restaurants, f"Which restaurant for {name}? {', '.join(restaurants)}?")
             name_counts = {}
             for dish in candidates:
                 name_counts[_name(dish[1])] = name_counts.get(_name(dish[1]), 0) + 1

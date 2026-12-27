@@ -223,11 +223,12 @@ class GenieAgent:
             return
 
         if is_order_refusal(message):
-            reply = "Okay, I’ll leave the cart for you to review."
+            reply = "Okay, I haven't placed or cancelled an order on this turn. I'll leave the cart unchanged for you to review."
             yield {"event": "token", "data": {"text": reply}}
             await remember_turn(reply)
             yield {"event": "done", "data": {
                 **conversation, "reply": reply, "tool_trace": [], "preview": None, "order": None,
+                "clarification": False,
             }}
             return
 
@@ -235,7 +236,9 @@ class GenieAgent:
         mcp_client = TwiggyMCPClient(bearer_token=bearer)
 
         explicit_confirm = is_explicit_confirmation(message)
-        handle_confirmation = explicit_confirm and (bool(offer) or confirmation_id is not None)
+        # Every explicit affirmative is handled by the server, including stale/unbound ones.
+        # An LLM must never invent a preview or decide what an unbound approval refers to.
+        handle_confirmation = explicit_confirm
         stored_history = await session_memory.recent_history(db, user.id, conv_id, turn_number)
         history_cleaned = _format_history(stored_history or history)
         refining = bool(history_cleaned and history_cleaned[-1]["role"] == "assistant"

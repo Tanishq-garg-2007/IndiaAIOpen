@@ -73,7 +73,7 @@ services:
       - key: MCP_IN_PROCESS
         value: "true"
       - key: CORS_ORIGINS
-        value: https://india-ai-open.vercel.app
+        value: https://india-ai-open.vercel.app,https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app
       - key: SIMULATOR_STEP_SECONDS
         value: "4.0"
       - key: HIGH_VALUE_THRESHOLD_INR

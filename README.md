@@ -36,11 +36,11 @@ Deployment manifests are ready in the repo:
 
 | Service | Local URL | Hosted URL | Live verification |
 | --- | --- | --- | --- |
-| Frontend (React + Vite) | `http://localhost:5173` | `https://india-ai-open.vercel.app` | Verified (`HTTP 200`) |
+| Frontend (React + Vite) | `http://localhost:5173` | `https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app` (alias: `https://india-ai-open.vercel.app`) | Verified (`HTTP 200`) |
 | Backend API (FastAPI) | `http://localhost:8000` | `https://twiggy-genie-judge.onrender.com` | Verified (`/health` `200 OK`, `/` index `200 OK`, `/docs`) |
 | Remote MCP Endpoint | `http://localhost:8000/mcp` | `https://twiggy-genie-judge.onrender.com/mcp` | Verified (`401` + `WWW-Authenticate: Bearer` unauth, `smoke_mcp.py` passed, `8/8` live edge cases passed) |
 
-For judging, the Render Blueprint ([render.yaml](render.yaml)) provisions a separate PostgreSQL database, generates a signing secret, runs the versioned migration before starting Uvicorn, and enables eval-token issuance (`ENABLE_EVAL_TOKENS=true`). Deploy the Vercel frontend with `VITE_API_BASE_URL=https://twiggy-genie-judge.onrender.com`, and set `CORS_ORIGINS=https://india-ai-open.vercel.app` on Render. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
+For judging, the Render Blueprint ([render.yaml](render.yaml)) provisions a separate PostgreSQL database, generates a signing secret, runs the versioned migration before starting Uvicorn, and enables eval-token issuance (`ENABLE_EVAL_TOKENS=true`). Deploy the Vercel frontend with `VITE_API_BASE_URL=https://twiggy-genie-judge.onrender.com`, and set `CORS_ORIGINS=https://india-ai-open.vercel.app,https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app` on Render. Render's free PostgreSQL plan expires after 30 days. [Render free plan limits](https://render.com/docs/free)
 
 Run the live MCP smoke test against the deployed judge service:
 

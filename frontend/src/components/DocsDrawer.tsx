@@ -176,7 +176,8 @@ const GUARDRAILS = [
 ];
 
 const ENDPOINTS = [
-  { label: 'Frontend (Vercel)', value: 'https://india-ai-open.vercel.app' },
+  { label: 'Frontend (Vercel main)', value: 'https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app' },
+  { label: 'Frontend (Vercel alias)', value: 'https://india-ai-open.vercel.app' },
   { label: 'Backend API (Render)', value: 'https://twiggy-genie-judge.onrender.com' },
   { label: 'API Docs (Swagger)', value: 'https://twiggy-genie-judge.onrender.com/docs' },
   { label: 'Health Check', value: 'https://twiggy-genie-judge.onrender.com/health' },

@@ -125,5 +125,6 @@ async def finish_cart_actions(
         add_args, notice, original_cart_hash = turn.pending_add
         if await save_checkout_offer(turn.db, turn.user.id, turn.conv_id, turn.turn_number,
                                       add_args=add_args, cart_hash=original_cart_hash):
+            turn.asked_clarification = False
             turn.final_reply_parts[:] = [notice]
             yield {"event": "token", "data": {"text": notice}}

@@ -9,7 +9,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 _JUDGE_RENDER_HOST = "twiggy-genie-judge.onrender.com"
-_JUDGE_FRONTEND_ORIGIN = "https://india-ai-open.vercel.app"
+_JUDGE_FRONTEND_ORIGINS = (
+    "https://india-ai-open.vercel.app",
+    "https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app",
+)
 _DEVELOPMENT_JWT_SECRET = "dev-secret-change-in-production-32-bytes"
 
 
@@ -61,8 +64,10 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         origins = [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
-        if self.render_external_hostname == _JUDGE_RENDER_HOST and _JUDGE_FRONTEND_ORIGIN not in origins:
-            origins.append(_JUDGE_FRONTEND_ORIGIN)
+        if self.render_external_hostname == _JUDGE_RENDER_HOST:
+            for judge_origin in _JUDGE_FRONTEND_ORIGINS:
+                if judge_origin not in origins:
+                    origins.append(judge_origin)
         return origins
 
     @property

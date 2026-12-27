@@ -283,7 +283,10 @@ def test_judge_render_cors_adds_only_the_public_frontend():
 
     judge = Settings(_env_file=None, render_external_hostname="twiggy-genie-judge.onrender.com", cors_origins="")
     other = Settings(_env_file=None, render_external_hostname="somewhere.onrender.com", cors_origins="")
-    assert judge.cors_origin_list == ["https://india-ai-open.vercel.app"]
+    assert judge.cors_origin_list == [
+        "https://india-ai-open.vercel.app",
+        "https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app",
+    ]
     assert other.cors_origin_list == []
 
 

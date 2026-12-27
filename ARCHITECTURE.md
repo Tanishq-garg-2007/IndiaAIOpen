@@ -57,7 +57,7 @@ The commerce layer applies a structured batch as a single transaction under the 
 
 | Component | Hosted URL | Platform |
 | --- | --- | --- |
-| **Frontend Web App** | https://india-ai-open.vercel.app | Vercel (SPA) |
+| **Frontend Web App** | https://india-ai-open-git-main-iit2024038-3736s-projects.vercel.app (alias: https://india-ai-open.vercel.app) | Vercel (SPA) |
 | **Backend API** | https://twiggy-genie-judge.onrender.com | Render Free (`GET /`, `/health`, `/docs`) |
 | **Remote MCP Endpoint** | https://twiggy-genie-judge.onrender.com/mcp | Streamable HTTP + Bearer JWT (`WWW-Authenticate: Bearer` on `401`) |
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from typing import Any, AsyncIterator
@@ -29,6 +28,7 @@ from app.agent.request import (
     NO_MATCH_PREFIX,
     SingleDishRequest,
 )
+from app.guardrails.sanitizer import sanitize_text
 
 MAX_TOOL_ITERATIONS = 6
 
@@ -38,6 +38,42 @@ _MUTATION_CLAIM_RE = re.compile(
     r"|\byour cart\s*:\s*[-•*]?\s*\d+)",
     re.I | re.M,
 )
+_PREVIEW_CLAIM_RE = re.compile(
+    r"\b(?:prepared|created|generated|issued)\b[^.!\n]{0,70}\bpreview\b"
+    r"|\b(?:your|the|order|checkout|cart)\s+preview\s+(?:is|has been)\s+(?:ready|prepared|created|generated)\b"
+    r"|\bhere(?:['’]s| is)\s+(?:your|the)\s+(?:(?:checkout|order|cart)\s+)?preview\b"
+    r"|\breview\s+(?:your|the)\s+preview\b[^.!\n]{0,80}\bconfirm\b"
+    r"|\breply\s+yes\s+to\s+confirm\b|प्रीव्यू\s+(?:तैयार|बना)\s*",
+    re.I,
+)
+_CANCEL_CLAIM_RE = re.compile(
+    r"\b(?:order\s+(?:is\s+|has been\s+|was\s+)?(?:now\s+|successfully\s+)?cancel(?:l)?ed|"
+    r"i(?:['’]ve| have)\s+(?:successfully\s+)?cancel(?:l)?ed\b[^.!\n]{0,40}\border\b|"
+    r"cancel(?:l)?ed\s+(?:your|the)\s+order)\b|ऑर्डर\s+(?:रद्द|कैंसल)\s+(?:हो गया|कर दिया)", re.I,
+)
+_PLACEMENT_CLAIM_RE = re.compile(
+    r"\b(?:order\s+(?:is\s+|has been\s+|was\s+)?(?:placed|confirmed)|"
+    r"i(?:['’]ve| have)\s+(?:successfully\s+)?(?:placed|confirmed)\b[^.!\n]{0,40}\border\b)\b", re.I,
+)
+_CLARIFY_RE = re.compile(
+    r"\b(?:what|which|where|how many|how much|could you (?:tell|choose|specify)|"
+    r"can you (?:tell|choose|specify)|do you (?:prefer|mean|want)|would you (?:prefer|rather|like)|are you looking for|"
+    r"please (?:tell|specify|choose)|kya|kaunsa|kaunsi|kitna|kitne|batao)\b|"
+    r"(?:क्या|कौन|कितन|बताइए|बताओ|चुनिए)", re.I,
+)
+
+
+def _ground_checkout_text(text: str, turn: GenieTurn, *, known_order_status: str | None) -> str:
+    """Never publish transactional claims without a successful, matching tool result."""
+    if _CANCEL_CLAIM_RE.search(text) and known_order_status != "CANCELLED":
+        return "I haven't cancelled an order on this turn. Your cart has not been submitted by this request."
+    if _PLACEMENT_CLAIM_RE.search(text) and not turn.latest_order and known_order_status != "PLACED":
+        return "I haven't placed an order on this turn. Review a fresh checkout preview before confirming."
+    if _PREVIEW_CLAIM_RE.search(text) and not (turn.latest_preview and turn.latest_preview.get("confirmation_id")):
+        if turn.cart_changed:
+            return "Your cart was updated. I'll check the new checkout total."
+        return "I haven't issued a checkout preview on this turn. Ask me to preview your cart before confirming."
+    return text
 
 
 def _grounded_cart_correction(live_cart_state: dict[str, Any] | None) -> str:
@@ -63,6 +99,8 @@ async def run_model_loop(
     last_step_tool_indices: set[int] = set()
     step_count = 1 if turn.candidate else MAX_TOOL_ITERATIONS
     no_catalog_match = False
+    model_parts: list[str] = []
+    known_order_status: str | None = None
     for step_idx in range(step_count):
         # Strip bulky tool JSON payloads from turns older than the previous step to stay under Groq's 7k ITPM cap.
         for old_i, msg in enumerate(turn.messages):
@@ -74,51 +112,44 @@ async def run_model_loop(
         state_line = _format_live_state(turn.user, turn.live_cart_state, turn.active_confirmation_id)
         call_messages = [*turn.messages, {"role": "system", "content": state_line}]
 
-        queue: asyncio.Queue[str | None] = asyncio.Queue()
-
-        async def _push_token(chunk: str) -> None:
-            await queue.put(chunk)
+        async def _buffer_token(_chunk: str) -> None:
+            # Provider streaming is retained for telemetry, but text is published only after grounding.
+            pass
 
         step_tools = turn.openai_tools or None
         if step_idx == MAX_TOOL_ITERATIONS - 1 and turn.tool_trace:
             step_tools = None
         turn.llm_calls += 1
-        llm_task = asyncio.create_task(
-            llm.complete(
+        try:
+            result_llm = await llm.complete(
                 call_messages,
                 tools=step_tools,
                 preferred_provider=preferred_provider,
-                on_token=None if turn.candidate else _push_token,
+                on_token=None if turn.candidate else _buffer_token,
             )
-        )
-
-        try:
-            while not llm_task.done() or not queue.empty():
-                try:
-                    chunk = await asyncio.wait_for(queue.get(), timeout=0.05)
-                except asyncio.TimeoutError:
-                    continue
-                if chunk is None:
-                    break
-                if not turn.candidate:
-                    yield {"event": "token", "data": {"text": chunk}}
-            result_llm = await llm_task
         except ProviderUnavailable as exc:
             turn.provider_attempts.extend(exc.attempts)
             if turn.explicit_confirm and not turn.handle_confirmation:
                 turn.final_reply_parts.append("There’s no active offer. Tell me what you’d like to search for or preview.")
                 break
+            if not (turn.candidate or turn.cart_changed) and turn.suggested_dishes:
+                options = []
+                for dish, restaurant in list(turn.suggested_dishes.values())[:5]:
+                    name = sanitize_text(dish.get("name") or "")[0]
+                    source = sanitize_text(restaurant)[0]
+                    if name:
+                        price = dish.get("estimated_total")
+                        cost = f" (estimated total ₹{price:.2f})" if isinstance(price, (int, float)) else ""
+                        options.append(f"{name}{' from ' + source if source else ''}{cost}")
+                if options:
+                    model_parts[:] = ["I found these catalog options before the model became unavailable: "
+                                      + "; ".join(options) + ". I haven't added or ordered anything."]
+                    turn.recoverable_provider_error = True
+                    break
             if not (turn.candidate or turn.cart_changed):
                 raise
             turn.recoverable_provider_error = True
             break
-        finally:
-            if not llm_task.done():
-                llm_task.cancel()
-                try:
-                    await llm_task
-                except (asyncio.CancelledError, Exception):
-                    pass
 
         # Accumulate telemetry (preserve first call TTFT if set).
         turn.telemetry.provider = result_llm.provider
@@ -144,7 +175,7 @@ async def run_model_loop(
             turn.telemetry.llm_ttft_ms = result_llm.llm_ttft_ms
 
         if result_llm.content and not turn.candidate:
-            turn.final_reply_parts.append(result_llm.content)
+            model_parts.append(result_llm.content)
 
         if not result_llm.tool_calls:
             break
@@ -153,6 +184,7 @@ async def run_model_loop(
         turn.messages.append({
             "role": "assistant",
             "content": result_llm.content or None,
+            "_tool_origin": {"provider": result_llm.provider, "model": result_llm.model_id},
             "tool_calls": [
                 {
                     "id": tc.id,
@@ -239,6 +271,8 @@ async def run_model_loop(
             yield {"event": "tool_start", "data": {"tool": exec_name, "arguments": exec_args}}
             tool_payload, trace_entry = await turn.call_tool(exec_name, exec_args, tc.name if intercepted_note else None)
             yield {"event": "tool_result", "data": trace_entry}
+            if exec_name in ("track_order", "cancel_order") and tool_payload.get("ok"):
+                known_order_status = (tool_payload.get("order") or {}).get("status")
             if exec_name == "search_restaurants":
                 for restaurant in tool_payload.get("restaurants", [])[:MAX_RESTAURANTS_CONTEXT]:
                     if restaurant.get("is_open"):
@@ -322,10 +356,15 @@ async def run_model_loop(
         if turn.pending_add or no_catalog_match or turn.latest_preview or (turn.cart_changed and not re.search(r"\b(?:and|also)\b", turn.message, re.I)):
             break
 
-    # Grounding guard: never allow the model to claim a cart mutation that no tool confirmed.
-    if not turn.cart_changed and not turn.latest_preview and not turn.latest_order and not no_catalog_match and not turn.pending_add:
-        joined = "\n".join(part for part in turn.final_reply_parts if part)
-        if joined and _MUTATION_CLAIM_RE.search(joined):
-            correction = _grounded_cart_correction(turn.live_cart_state)
-            turn.final_reply_parts[:] = [correction]
-            yield {"event": "token", "data": {"text": correction}}
+    # Only publish model prose once it has survived the tool-state checks. Failed provider
+    # streams and intermediate claims must never appear as successful actions in SSE or JSON.
+    if not no_catalog_match and not turn.pending_add and model_parts:
+        joined = "\n".join(model_parts)
+        if not turn.cart_changed and not turn.latest_preview and not turn.latest_order and _MUTATION_CLAIM_RE.search(joined):
+            joined = _grounded_cart_correction(turn.live_cart_state)
+        joined = _ground_checkout_text(joined, turn, known_order_status=known_order_status)
+        turn.final_reply_parts.append(joined)
+        if not (turn.cart_changed or turn.latest_preview or turn.latest_order) and _CLARIFY_RE.search(joined):
+            if "?" in joined or re.search(r"\bplease (?:tell|specify|choose)\b", joined, re.I):
+                turn.asked_clarification = True
+        yield {"event": "token", "data": {"text": joined}}

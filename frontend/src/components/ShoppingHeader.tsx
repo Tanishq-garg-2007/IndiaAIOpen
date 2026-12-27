@@ -1,6 +1,7 @@
-import { BarChart3, BookOpen, FileText, LogOut, ReceiptText, Sparkles, Users, UtensilsCrossed } from 'lucide-react';
+import { BarChart3, BookOpen, FileText, LogOut, ReceiptText, Sparkles, Users } from 'lucide-react';
 import type { UserProfile } from '../types';
 import { CityProfileSwitcher } from './CityProfileSwitcher';
+import { TwiggyLogo } from './TwiggyLogo';
 
 const shoppingModes = [
   { id: 'menu', label: 'Menu', Icon: BookOpen },
@@ -26,9 +27,7 @@ export function ShoppingHeader({
     <header className="shrink-0 border-b border-stone-200 bg-white">
       <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-4 py-2.5 sm:px-6">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-amber-500 text-white shadow-sm">
-            <UtensilsCrossed className="h-4.5 w-4.5" />
-          </div>
+          <TwiggyLogo className="h-9 w-9" />
           <div>
             <h1 className="text-base font-extrabold leading-none tracking-tight text-stone-900">
               Twiggy
